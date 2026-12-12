@@ -29,6 +29,12 @@ describe.concurrent("upgrade command", () => {
     expect(result.events).toEqual([{ latest: "pnpm" }, { method: "pnpm", version: "0.0.0-beta-new" }])
   })
 
+  test("a configured provider takes precedence over an explicit stock method", async () => {
+    const result = await cli(["--method", "curl"], { UPGRADE_TEST_PROVIDER: "/update-provider" })
+    expect(result.exitCode).toBe(0)
+    expect(result.events).toEqual([{ latest: "provider" }, { method: "provider", version: "0.0.0-beta-new" }])
+  })
+
   test("accepts an explicit version and method without detection or a version lookup", async () => {
     const result = await cli(["v0.0.0-beta-target", "--method", "pnpm"])
     expect(result.exitCode).toBe(0)

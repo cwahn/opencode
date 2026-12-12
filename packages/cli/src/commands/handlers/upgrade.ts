@@ -13,7 +13,9 @@ export default Runtime.handler(
     function* (input) {
       intro("Upgrade")
       const updater = yield* Updater.Service
-      const method = Option.getOrUndefined(input.method) ?? (yield* updater.method())
+      const method = (yield* updater.provider())
+        ? "provider"
+        : (Option.getOrUndefined(input.method) ?? (yield* updater.method()))
       if (!method)
         return yield* Effect.fail(
           (yield* updater.managed(Option.getOrUndefined(input.target))) ??

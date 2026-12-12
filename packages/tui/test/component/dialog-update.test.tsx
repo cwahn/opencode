@@ -9,9 +9,32 @@ import { Keymap } from "../../src/context/keymap"
 import { ThemeProvider } from "../../src/context/theme"
 import { DialogProvider } from "../../src/ui/dialog"
 import { ToastProvider } from "../../src/ui/toast"
+import { createAppFixture } from "../fixture/app"
 import { emptyThemeSource, tmpdir } from "../fixture/fixture"
 import { TestTuiContexts } from "../fixture/tui-environment"
 import { createTuiResolvedConfig } from "../fixture/tui-runtime"
+
+test("opening an advisory notice checks the build instead of offering installation", async () => {
+  await using app = await createAppFixture({
+    updater: {
+      remote: false,
+      subscribe(notify) {
+        notify({ type: "available", version: "2.5.2+local", recheck: true })
+        return () => {}
+      },
+      check: async () => ({ type: "unavailable", message: "The patched build failed." }),
+      apply: async () => {
+        throw new Error("Unavailable builds cannot be installed")
+      },
+    },
+  })
+  await app.waitForFrame((frame) => frame.includes("2.5.2+local"))
+  await app.mockInput.typeText("/update")
+  await app.waitForFrame((frame) => frame.includes("Update OpenCode"))
+  app.mockInput.pressKey("RETURN")
+  await app.waitForFrame((frame) => frame.includes("The patched build failed."))
+  expect(app.captureCharFrame()).not.toMatch(/Skip\s+Update/)
+})
 
 test("installation progress replaces checking while the update job is still pending", async () => {
   await using temporary = await tmpdir()

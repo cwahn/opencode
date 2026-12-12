@@ -9,7 +9,7 @@ import { useEpilogue } from "./epilogue"
 import { useDialog } from "../ui/dialog"
 import { DialogUpdate } from "../component/dialog-update"
 
-type ClientNotice = { readonly type: "available" | "installed"; readonly version: string }
+type ClientNotice = { readonly type: "available" | "installed"; readonly version: string; readonly recheck?: true }
 type Notice = ClientNotice & ({ readonly source: "client" } | { readonly source: "server"; readonly remote: boolean })
 export type UpdateState =
   | ClientNotice
@@ -110,11 +110,16 @@ export const { use: useUpdateNotification, provider: UpdateNotificationProvider 
       const active = state()
       // The notification can predate an installation through /update.
       if (known && active?.type !== "installing" && !(active?.type === "installed" && active.version === known.version))
-        setState({ type: known.type, version: known.version })
-      const status = state()?.type
+        setState(known.recheck ? undefined : { type: known.type, version: known.version })
+      const currentState = state()
+      // A provider can notify about a failed build; only a fresh check may offer installation.
+      const needsCheck =
+        !currentState ||
+        currentState.type === "failed" ||
+        (currentState.type === "available" && currentState.recheck)
       dialog.replace(() => (
         <DialogUpdate
-          check={status === undefined || status === "failed" ? check : undefined}
+          check={needsCheck ? check : undefined}
           state={state}
           skip={dismiss}
           install={install}

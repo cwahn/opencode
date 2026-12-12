@@ -14,7 +14,8 @@ import { errorMessage } from "../util/error"
 export const methods = ["curl", "npm", "pnpm", "bun", "yarn", "vp", "brew", "winget"] as const
 
 export type Method = (typeof methods)[number]
-export type RunResult = { readonly type: "available" | "installed"; readonly version: string }
+type UpgradeMethod = Method | "provider"
+export type RunResult = { readonly type: "available" | "installed"; readonly version: string; readonly recheck?: true }
 export type CheckResult = RunResult | { readonly type: "unavailable"; readonly message: string }
 
 export class UpgradeError extends Error {
@@ -47,8 +48,21 @@ const decodeVpPackages = Schema.decodeUnknownOption(
 const decodeManifestVersion = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ version: Schema.String })),
 )
+const decodeProviderStatus = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      protocol: Schema.Literal(1),
+      state: Schema.Literals(["ready", "building", "failed", "idle", "error"]),
+      latest: Schema.NullOr(Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+$/))),
+      version: Schema.NullOr(Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+\+local$/))),
+      message: Schema.NullOr(Schema.String),
+      url: Schema.NullOr(Schema.String),
+    }),
+  ),
+)
 
-const installNames: Record<Method, string> = {
+const installNames: Record<UpgradeMethod, string> = {
+  provider: "The update provider",
   curl: "The OpenCode installer",
   npm: "npm",
   pnpm: "pnpm",
@@ -115,8 +129,9 @@ export interface Interface {
   readonly method: () => Effect.Effect<Method | undefined>
   /** Explains how to update a copy that Volta or mise manages, which `method` leaves undetected. */
   readonly managed: (version?: string) => Effect.Effect<UpgradeError | undefined, Error>
-  readonly latest: (method?: Method) => Effect.Effect<string, Error>
-  readonly upgrade: (method: Method, version: string) => Effect.Effect<void, Error>
+  readonly provider: () => Effect.Effect<string | undefined>
+  readonly latest: (method?: UpgradeMethod) => Effect.Effect<string, Error>
+  readonly upgrade: (method: UpgradeMethod, version: string) => Effect.Effect<void, Error>
   readonly removal: (
     method: Method,
   ) => { readonly command: ReadonlyArray<string>; readonly run: Effect.Effect<void, Error> } | undefined
@@ -124,12 +139,18 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/cli/Updater") {}
 
-export function decodePolicy(text: string): Policy | undefined {
+function parseConfig(text: string) {
   // The CLI only projects this host-level preference instead of initializing
   // the location-scoped server configuration graph.
   const errors: ParseError[] = []
   const input: unknown = parse(text, errors, { allowTrailingComma: true })
   if (errors.length || typeof input !== "object" || input === null) return
+  return input
+}
+
+export function decodePolicy(text: string): Policy | undefined {
+  const input = parseConfig(text)
+  if (!input) return
   if ("update" in input) {
     const value = input.update
     if (value === "disable" || value === "notify" || value === "auto") return value
@@ -195,15 +216,24 @@ const make = Effect.gen(function* () {
       : undefined
   const npm = prefixNpm ?? "npm"
 
-  const readPolicy = Effect.fnUntraced(function* () {
+  const readConfig = Effect.fnUntraced(function* <A>(decode: (text: string) => A | undefined) {
     const values = yield* Effect.forEach(["config.json", "opencode.json", "opencode.jsonc"], (name) =>
       fs.readFileString(path.join(global.config, name)).pipe(
-        Effect.map(decodePolicy),
+        Effect.map(decode),
         Effect.orElseSucceed(() => undefined),
       ),
     )
-    return values.findLast((value) => value !== undefined) ?? "notify"
+    return values.findLast((value) => value !== undefined)
   })
+
+  const provider = () =>
+    readConfig((text) => {
+      const input = parseConfig(text)
+      if (!input || !("update_provider" in input)) return
+      const value = input.update_provider
+      if (typeof value !== "string" || !value.trim()) return
+      return value.startsWith("~/") ? path.join(global.home, value.slice(2)) : path.resolve(global.config, value)
+    })
 
   const exec = Effect.fnUntraced(function* (command: string[], timeout: Duration.Input = "30 seconds") {
     // The prefix's npm and the package's postinstall run `node` from PATH, which may be missing or belong to another
@@ -223,8 +253,43 @@ const make = Effect.gen(function* () {
           code: result.exitCode,
           stdout: result.stdout.toString("utf8"),
           stderr: result.stderr.toString("utf8"),
+          stdoutTruncated: result.stdoutTruncated,
         })),
       )
+  })
+
+  const providerStatus = Effect.fnUntraced(function* (executable: string) {
+    const result = yield* exec([executable, "status", "--json", "--current", OPENCODE_VERSION], "20 seconds")
+    if (result.code !== 0) return yield* Effect.fail(new Error(resultDetail(result)))
+    const status = Option.getOrUndefined(decodeProviderStatus(result.stdout))
+    if (
+      result.stdoutTruncated ||
+      !status ||
+      (status.state === "ready" && !status.version) ||
+      (status.version !== null && !parseReleaseVersion(status.version)) ||
+      (status.latest !== null && !parseReleaseVersion(status.latest))
+    )
+      return yield* Effect.fail(new Error("Invalid update provider status (expected protocol 1)"))
+    return status
+  })
+
+  const providerMessage = (status: Effect.Success<ReturnType<typeof providerStatus>>) => {
+    const message =
+      status.state === "building" && status.latest
+        ? `v${status.latest} is out; the patched build is in progress`
+        : status.message || `Update provider state: ${status.state}`
+    return [message, status.url].filter(Boolean).join("\n")
+  }
+
+  const checkProvider = Effect.fnUntraced(function* (executable: string) {
+    const status = yield* providerStatus(executable)
+    if (status.state !== "ready" && status.state !== "idle")
+      return { type: "unavailable" as const, message: providerMessage(status) }
+    const current = yield* Ref.get(installedVersion)
+    if (status.state === "ready" && status.version && status.version !== current)
+      return { type: "available" as const, version: status.version, recheck: true as const }
+    if (current !== OPENCODE_VERSION) return { type: "installed" as const, version: current }
+    return undefined
   })
 
   const curlPath = path.resolve(
@@ -398,12 +463,17 @@ const make = Effect.gen(function* () {
     return version
   })
 
-  const latest = (selected?: Method) =>
-    (selected ? Effect.succeed(selected) : method()).pipe(
-      Effect.flatMap((method) =>
-        method === "winget" ? wingetVersion() : release(method).pipe(Effect.map((data) => data.version)),
-      ),
-    )
+  const latest = Effect.fnUntraced(function* (selected?: UpgradeMethod) {
+    const executable = yield* provider()
+    if (executable) {
+      const result = yield* checkProvider(executable)
+      if (result?.type === "unavailable") return yield* Effect.fail(new Error(result.message))
+      return result?.type === "available" ? result.version : OPENCODE_VERSION
+    }
+    if (selected === "provider") return yield* Effect.fail(new Error("The update provider is no longer configured"))
+    const detected = selected ?? (yield* method())
+    return detected === "winget" ? yield* wingetVersion() : (yield* release(detected)).version
+  })
 
   const managedError = (owner: { name: string; command: string }, target: string) =>
     new UpgradeError({
@@ -447,7 +517,7 @@ const make = Effect.gen(function* () {
   }
 
   const runUpgrade = (input: {
-    readonly method: Method
+    readonly method: UpgradeMethod
     readonly command: string[]
     readonly displayCommand?: string[]
     readonly title?: string
@@ -480,9 +550,21 @@ const make = Effect.gen(function* () {
     )
   }
 
-  const upgrade = Effect.fnUntraced(function* (method: Method, input: string) {
+  const upgradeLock = () => flock.acquire("cli-upgrade", undefined, { timeoutMs: Duration.toMillis("15 minutes") })
+  const installProvider = (executable: string, version: string) =>
+    Effect.scoped(
+      Effect.andThen(upgradeLock(), runUpgrade({ method: "provider", command: [executable, "install", version] })),
+    ).pipe(Effect.tap(() => Ref.set(installedVersion, version)))
+
+  const upgrade = Effect.fnUntraced(function* (method: UpgradeMethod, input: string) {
     if (!parseReleaseVersion(input)) return yield* Effect.fail(new Error(`Invalid version: ${input}`))
     const version = input.trim().replace(/^v/, "")
+    const providerPath = yield* provider()
+    if (providerPath) {
+      yield* installProvider(providerPath, version)
+      return
+    }
+    if (method === "provider") return yield* Effect.fail(new Error("The update provider is no longer configured"))
     const packageName =
       method === "winget"
         ? wingetPackage
@@ -518,7 +600,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         // Other OpenCode processes may be installing at the same time. Wait longer than the
         // slowest install (curl runs two 5-minute commands).
-        yield* flock.acquire("cli-upgrade", undefined, { timeoutMs: Duration.toMillis("15 minutes") })
+        yield* upgradeLock()
         if (method === "bun") {
           // Bun does not prune old versions from its shared package cache.
           yield* fs.makeDirectory(global.cache, { recursive: true })
@@ -605,7 +687,11 @@ const make = Effect.gen(function* () {
   })
 
   const inspect = Effect.fnUntraced(function* () {
-    if (OPENCODE_LOCAL || ["1", "true"].includes(process.env.OPENCODE_DISABLE_AUTOUPDATE?.toLowerCase() ?? "")) {
+    const executable = yield* provider()
+    if (
+      (OPENCODE_LOCAL && !executable) ||
+      ["1", "true"].includes(process.env.OPENCODE_DISABLE_AUTOUPDATE?.toLowerCase() ?? "")
+    ) {
       yield* Effect.logInfo("update check skipped", {
         reason: OPENCODE_LOCAL ? "local-install" : "disabled",
         version: OPENCODE_VERSION,
@@ -613,13 +699,23 @@ const make = Effect.gen(function* () {
       })
       return undefined
     }
-    const policy = yield* readPolicy()
+    const policy = (yield* readConfig(decodePolicy)) ?? "notify"
     if (policy === "disable") {
       yield* Effect.logInfo("update check skipped", { reason: "policy-disabled" })
       return undefined
     }
 
     const current = yield* Ref.get(installedVersion)
+    if (executable) {
+      const status = yield* providerStatus(executable)
+      yield* Effect.logInfo("update provider status", { state: status.state, latest: status.latest })
+      // A failed build should draw attention even under auto policy, but cannot be installed.
+      if (status.state === "ready" && status.version && status.version !== current)
+        return { policy, version: status.version, executable }
+      if (status.state === "failed" && status.latest && `${status.latest}+local` !== current)
+        return { policy: "notify" as const, version: `${status.latest}+local`, executable }
+      return undefined
+    }
     const version = yield* latest()
     yield* Effect.logInfo("update check", {
       current,
@@ -631,7 +727,7 @@ const make = Effect.gen(function* () {
       return undefined
     }
     yield* Effect.logInfo("OpenCode update available", { current, latest: version, action: next })
-    return { policy, version }
+    return { policy, version, executable }
   })
 
   const install = Effect.fnUntraced(function* (version: string) {
@@ -648,6 +744,7 @@ const make = Effect.gen(function* () {
   })
 
   const apply = Effect.fn("cli.updater.apply")(function* (version: string) {
+    if (yield* provider()) return yield* upgrade("provider", version)
     if (yield* install(version)) return
     const error = yield* managed(version)
     return yield* Effect.fail(
@@ -660,6 +757,8 @@ const make = Effect.gen(function* () {
   })
 
   const check = Effect.fn("cli.updater.check")(function* () {
+    const executable = yield* provider()
+    if (executable) return yield* checkProvider(executable)
     if (OPENCODE_LOCAL)
       return {
         type: "unavailable" as const,
@@ -696,15 +795,21 @@ const make = Effect.gen(function* () {
     function* (onInstall: (version: string) => void = () => {}) {
       const result = yield* inspect()
       if (!result) return undefined
-      if (result.policy === "notify") return { type: "available" as const, version: result.version }
+      if (result.policy === "notify")
+        return {
+          type: "available" as const,
+          version: result.version,
+          ...(result.executable ? { recheck: true as const } : {}),
+        }
       onInstall(result.version)
-      if (!(yield* install(result.version))) return yield* Effect.fail(new Error("Installation method not found"))
+      if (result.executable) yield* installProvider(result.executable, result.version)
+      else if (!(yield* install(result.version))) return yield* Effect.fail(new Error("Installation method not found"))
       return { type: "installed" as const, version: result.version }
     },
     Effect.catch((error) => Effect.logWarning("update check failed", { error }).pipe(Effect.as(undefined))),
   )
 
-  return Service.of({ run, check, apply, method, managed, latest, upgrade, removal })
+  return Service.of({ run, check, apply, method, managed, provider, latest, upgrade, removal })
 })
 
 export const layer = Layer.effect(Service, make)
