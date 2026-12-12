@@ -1,0 +1,781 @@
+From e587d0c734ac7379ec59a8b377e7311b255cd2e2 Mon Sep 17 00:00:00 2001
+From: cwahn <80148667+cwahn@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 16:05:35 +0900
+Subject: [PATCH 1/3] feat(tui): add session.max_width conversation cap
+
+---
+ packages/cli/test/config.test.ts              |  28 +++
+ packages/tui/src/component/dialog-config.tsx  |  21 ++-
+ packages/tui/src/config/index.tsx             |   3 +
+ packages/tui/src/routes/session/form.tsx      |   6 +-
+ packages/tui/src/routes/session/index.tsx     |  41 ++++-
+ .../tui/src/routes/session/permission.tsx     |  21 ++-
+ .../tui/src/routes/session/render-context.tsx |   4 +-
+ packages/tui/test/config-v2.test.tsx          |  51 ++++++
+ packages/tui/test/fixture/session.ts          | 173 ++++++++++++++++++
+ packages/tui/test/session-width.test.tsx      | 149 +++++++++++++++
+ 10 files changed, 477 insertions(+), 20 deletions(-)
+ create mode 100644 packages/tui/test/fixture/session.ts
+ create mode 100644 packages/tui/test/session-width.test.tsx
+
+diff --git a/packages/cli/test/config.test.ts b/packages/cli/test/config.test.ts
+index a73118c278..19cbff0cd9 100644
+--- a/packages/cli/test/config.test.ts
++++ b/packages/cli/test/config.test.ts
+@@ -34,6 +34,10 @@ test("generates reusable keybind schemas and preserves descriptions and numeric
+     ["schema", "properties", "attention", "anyOf", 0, "properties", "volume", "anyOf", 0],
+     { type: "number", minimum: 0, maximum: 1 },
+   )
++  expect(document).toHaveProperty(
++    ["schema", "properties", "session", "anyOf", 0, "properties", "max_width", "anyOf", 0],
++    { type: "integer", minimum: 80, maximum: Number.MAX_SAFE_INTEGER },
++  )
+ })
+ 
+ test("includes the published schema when creating cli.json", async () => {
+@@ -582,6 +586,30 @@ test("updates a config draft while preserving JSONC comments", async () => {
+   expect(await Bun.file(path.join(directory.path, "cli.json")).text()).toContain("// Keep this comment")
+ })
+ 
++test("removes the session width property without rewriting the rest of the JSONC", async () => {
++  await using directory = await tmpdir()
++  const file = path.join(directory.path, "cli.json")
++  await Bun.write(
++    file,
++    '{\n  "session": {\n    // Keep the scrollbar\n    "scrollbar": true,\n    "max_width": 110\n  }\n}\n',
++  )
++
++  const config = await run(
++    directory.path,
++    Effect.gen(function* () {
++      const service = yield* Config.Service
++      return yield* service.update((draft) => {
++        delete draft.session?.max_width
++      })
++    }),
++  )
++
++  expect(config.session).toEqual({ scrollbar: true })
++  const text = await Bun.file(file).text()
++  expect(text).toContain("// Keep the scrollbar")
++  expect(text).not.toContain("max_width")
++})
++
+ async function waitForFile(file: string, exited: Promise<number>, stderr: Promise<string>, timeoutMs = 20_000) {
+   const state = { done: false }
+   const outcome = await Promise.race([
+diff --git a/packages/tui/src/component/dialog-config.tsx b/packages/tui/src/component/dialog-config.tsx
+index e6cb511b05..4cb0294966 100644
+--- a/packages/tui/src/component/dialog-config.tsx
++++ b/packages/tui/src/component/dialog-config.tsx
+@@ -78,6 +78,16 @@ export const settings: Setting[] = [
+     labels: ["off", "on"],
+     keywords: ["scroll bar"],
+   },
++  {
++    title: "Max width",
++    category: "Session",
++    path: ["session", "max_width"],
++    description: "Cap and center the conversation column",
++    default: undefined,
++    values: [undefined, 80, 100, 120, 160],
++    format: (value) => (value === undefined ? "off" : `${value} cells`),
++    keywords: ["width", "center", "column", "reading"],
++  },
+   {
+     title: "Scroll on send",
+     category: "Session",
+@@ -454,8 +464,13 @@ export function DialogConfig(props: { current?: string }) {
+     const setting = settings[index]
+     const current = value(setting)
+     const choices = values(setting)
++    const choice = choices?.indexOf(current) ?? -1
+     const next = choices
+-      ? choices[(choices.indexOf(current) + direction + choices.length) % choices.length]
++      ? choice === -1 && typeof current === "number" && choices.includes(undefined)
++        ? direction > 0
++          ? choices.find((value) => typeof value === "number" && value > current)
++          : choices.findLast((value) => typeof value === "number" && value < current)
++        : choices[(choice + direction + choices.length) % choices.length]
+       : Math.min(setting.max!, Math.max(setting.min!, Number(current) + direction * setting.step!))
+     if (next === current) return
+     setSaving(true)
+@@ -465,7 +480,9 @@ export function DialogConfig(props: { current?: string }) {
+           if (!result[key] || typeof result[key] !== "object") result[key] = {}
+           return result[key] as Record<string, unknown>
+         }, draft)
+-        parent[setting.path.at(-1)!] = next
++        const key = setting.path.at(-1)!
++        if (next === undefined) delete parent[key]
++        else parent[key] = next
+       })
+       .catch(toast.error)
+       .finally(() => setSaving(false))
+diff --git a/packages/tui/src/config/index.tsx b/packages/tui/src/config/index.tsx
+index 8d7c4744ba..34d5117243 100644
+--- a/packages/tui/src/config/index.tsx
++++ b/packages/tui/src/config/index.tsx
+@@ -159,6 +159,9 @@ export const Info = Schema.Struct({
+         description: "Session sidebar visibility; 'auto' shows it when space permits",
+       }),
+       scrollbar: Schema.optional(Schema.Boolean).annotate({ description: "Show the session transcript scrollbar" }),
++      max_width: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(80))).annotate({
++        description: "Maximum width of the session conversation in terminal cells; omit to use the available width",
++      }),
+       submit_scroll: Schema.optional(Schema.Literals(["bottom", "keep"])).annotate({
+         description: "Jump to the latest message when sending a prompt, or keep the current transcript position",
+       }),
+diff --git a/packages/tui/src/routes/session/form.tsx b/packages/tui/src/routes/session/form.tsx
+index e65b56a6fe..f425718c71 100644
+--- a/packages/tui/src/routes/session/form.tsx
++++ b/packages/tui/src/routes/session/form.tsx
+@@ -1,5 +1,5 @@
+ import { createStore, unwrap } from "solid-js/store"
+-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
++import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, useContext } from "solid-js"
+ import { usePaste, useRenderer, useTerminalDimensions } from "@opentui/solid"
+ import {
+   decodePasteBytes,
+@@ -35,6 +35,7 @@ import {
+   isFormAnswerField,
+ } from "../../util/form"
+ import type { FormAnswerField } from "../../util/form"
++import { context } from "./render-context"
+ 
+ export const FORM_MODE = "form"
+ 
+@@ -62,6 +63,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
+   const theme = useTheme()
+   const renderer = useRenderer()
+   const dimensions = useTerminalDimensions()
++  const session = useContext(context)
+   const dialog = useDialog()
+   const keymap = Keymap.use()
+   const enabled = useInteractivity()
+@@ -120,7 +122,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
+   const tabs = createMemo(() => (single() ? 1 : fields().length + 1))
+   const tabbed = createMemo(() => {
+     const width = fields().reduce((sum, item) => sum + truncate(formLabel(item), 24).length + 3, "Submit".length + 3)
+-    return width <= dimensions().width - 8
++    return width <= (session?.breakpointWidth?.() ?? dimensions().width) - 8
+   })
+   const completed = (item: FormField) => {
+     const value = store.answers[item.key]
+diff --git a/packages/tui/src/routes/session/index.tsx b/packages/tui/src/routes/session/index.tsx
+index 13d2ac5a6f..2c51cae6fd 100644
+--- a/packages/tui/src/routes/session/index.tsx
++++ b/packages/tui/src/routes/session/index.tsx
+@@ -283,6 +283,7 @@ export function Session(props: {
+   const dimensions = useTerminalDimensions()
+   const thinkingMode = createMemo<ThinkingMode>(() => config.session?.thinking ?? "hide")
+   const showScrollbar = createMemo(() => config.session?.scrollbar ?? false)
++  const maxWidth = createMemo(() => config.session?.max_width)
+   const markdownMode = createMemo(() => config.session?.markdown ?? "rendered")
+   const diffWrapMode = createMemo(() => config.diffs?.wrap ?? "word")
+   const groupExploration = createMemo(() => config.session?.grouping !== "none")
+@@ -299,7 +300,17 @@ export function Session(props: {
+     enabled: () => props.sidebarVisible && dimensions().width - props.verticalTabsWidth <= 120 && !disabled(),
+     commands: [{ bind: "escape,ctrl+c", title: "Close sidebar", group: "Session", run: props.onToggleSidebar }],
+   }))
+-  const contentWidth = createMemo(() => (props.width ?? dimensions().width - props.verticalTabsWidth) - 4)
++  const contentWidth = createMemo(() => {
++    const cap = maxWidth()
++    const available = (props.width ?? dimensions().width - props.verticalTabsWidth) - 4
++    return cap === undefined ? available : Math.min(cap, available)
++  })
++  const transcriptContent = createMemo<JSX.IntrinsicElements["scrollbox"]["contentOptions"]>(() => {
++    const cap = maxWidth()
++    return cap === undefined
++      ? { layoutMode: "list", width: undefined, minWidth: "100%", maxWidth: "100%", alignSelf: "flex-start" }
++      : { layoutMode: "list", width: "100%", minWidth: 0, maxWidth: cap, alignSelf: "center" }
++  })
+   const models = createMemo(() => data.location.model.list(location()) ?? [])
+ 
+   const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
+@@ -358,9 +369,10 @@ export function Session(props: {
+ 
+   createEffect(
+     on(
+-      () => [dimensions().width, dimensions().height, props.verticalTabsWidth] as const,
+-      (_, previous) => {
++      () => [dimensions().width, dimensions().height, props.verticalTabsWidth, maxWidth()] as const,
++      (current, previous) => {
+         if (!previous) return
++        if (previous[3] !== current[3]) windowTranscript()
+         clearMessageNavigation()
+         if (scroll && !scroll.isDestroyed) updateAwayFromBottom()
+       },
+@@ -414,6 +426,11 @@ export function Session(props: {
+   let sent = false
+   let restored = false
+   let scroll: ScrollBoxRenderable
++  function forwardMarginScroll(event: MouseEvent) {
++    if (event.target !== event.currentTarget || !scroll || scroll.isDestroyed) return
++    event.stopPropagation()
++    scroll.processMouseEvent(new MouseEvent(scroll, event))
++  }
+   createEffect(() => {
+     if (restored || !synced() || !rowsSynced() || !scroll || scroll.isDestroyed) return
+     restored = true
+@@ -1701,6 +1718,7 @@ export function Session(props: {
+         get width() {
+           return contentWidth()
+         },
++        breakpointWidth: () => (maxWidth() === undefined ? dimensions().width : contentWidth() + 4),
+         terminal: {
+           get width() {
+             return terminalWidth()
+@@ -1747,6 +1765,7 @@ export function Session(props: {
+           paddingBottom={1}
+           paddingLeft={dimensions().width < 44 ? 1 : 2}
+           paddingRight={dimensions().width < 44 ? 1 : 2}
++          onMouseScroll={maxWidth() === undefined ? undefined : forwardMarginScroll}
+         >
+           <Show when={session()}>
+             <box flexGrow={1} minHeight={0} position="relative">
+@@ -1758,9 +1777,11 @@ export function Session(props: {
+                   scroll.content.on("resize", contentResized)
+                 }}
+                 viewportOptions={{
++                  paddingLeft: maxWidth() !== undefined && showScrollbar() ? 1 : 0,
+                   paddingRight: showScrollbar() ? 1 : 0,
+                 }}
+                 verticalScrollbarOptions={{
++                  position: maxWidth() === undefined ? "relative" : "absolute",
+                   paddingLeft: 1,
+                   visible: showScrollbar(),
+                   trackOptions: {
+@@ -1771,7 +1792,7 @@ export function Session(props: {
+                 stickyScroll={!navigationMessage() && !navigationSlack()}
+                 stickyStart="bottom"
+                 // Rows never grow or shrink, so a change to one row lays out only that row.
+-                contentOptions={{ layoutMode: "list" }}
++                contentOptions={transcriptContent()}
+                 flexGrow={1}
+                 scrollAcceleration={scrollAcceleration()}
+                 onMouseScroll={(event) => {
+@@ -1802,7 +1823,15 @@ export function Session(props: {
+                 </Show>
+               </scrollbox>
+             </box>
+-            <box height={1} flexShrink={0} flexDirection="row" justifyContent="flex-end">
++            <box
++              height={1}
++              flexShrink={0}
++              flexDirection="row"
++              justifyContent="flex-end"
++              width="100%"
++              alignSelf="center"
++              maxWidth={maxWidth() ?? "100%"}
++            >
+               <Show when={firstJump()}>
+                 <text fg={theme.text.feedback.info.base}>Loading session history…</text>
+               </Show>
+@@ -1822,7 +1851,7 @@ export function Session(props: {
+                 </box>
+               </Show>
+             </box>
+-            <box flexShrink={0}>
++            <box flexShrink={0} width="100%" alignSelf="center" maxWidth={maxWidth() ?? "100%"}>
+               <Show when={!composer.open && !disabled() && queuedPrompts().length > 0}>
+                 <QueuedPromptDock prompts={queuedPrompts()} onOpen={openQueuedPrompts} />
+               </Show>
+diff --git a/packages/tui/src/routes/session/permission.tsx b/packages/tui/src/routes/session/permission.tsx
+index 3618f19e0f..c3c7715f59 100644
+--- a/packages/tui/src/routes/session/permission.tsx
++++ b/packages/tui/src/routes/session/permission.tsx
+@@ -1,5 +1,5 @@
+ import { createStore } from "solid-js/store"
+-import { createMemo, For, Match, Show, Switch } from "solid-js"
++import { createMemo, For, Match, Show, Switch, useContext } from "solid-js"
+ import { Portal, useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
+ import type { TextareaRenderable } from "@opentui/core"
+ import { useTheme, useThemes } from "../../context/theme"
+@@ -16,15 +16,17 @@ import { usePathFormatter } from "../../context/path-format"
+ import { SimulationSemantics } from "../../simulation/semantics"
+ import { PatchDiff } from "../../component/patch-diff"
+ import { useToast } from "../../ui/toast"
++import { context } from "./render-context"
+ 
+ type PermissionStage = "permission" | "reject"
+ 
+-function EditBody(props: { file?: string; diff?: string; patch?: string }) {
++function EditBody(props: { file?: string; diff?: string; patch?: string; expanded: boolean }) {
+   const theme = useTheme()
+   const themes = useThemes()
+   const syntax = themes.currentSyntax
+   const config = useConfig().data
+   const dimensions = useTerminalDimensions()
++  const session = useContext(context)
+ 
+   const filepath = createMemo(() => props.file ?? "")
+   const diff = createMemo(() => props.diff ?? "")
+@@ -33,7 +35,8 @@ function EditBody(props: { file?: string; diff?: string; patch?: string }) {
+     const diffView = config.diffs?.view
+     if (diffView === "unified") return "unified"
+     if (diffView === "split") return "split"
+-    return dimensions().width > 120 ? "split" : "unified"
++    const width = props.expanded ? dimensions().width : (session?.breakpointWidth?.() ?? dimensions().width)
++    return width > 120 ? "split" : "unified"
+   })
+ 
+   const ft = createMemo(() => filetype(filepath()))
+@@ -165,9 +168,9 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
+             },
+             pathFormatter.format,
+           )
+-          const presentationBody = () =>
++          const presentationBody = (expanded: boolean) =>
+             props.request.action === "edit" ? (
+-              <EditBody file={current.file} diff={current.diff} patch={current.patch} />
++              <EditBody file={current.file} diff={current.diff} patch={current.patch} expanded={expanded} />
+             ) : props.request.action === "external_directory" ? (
+               <Show when={current.lines.length > 0}>
+                 <box paddingLeft={1} gap={1}>
+@@ -220,8 +223,8 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
+               semanticLabel={permissionSemanticLabel(props.request.action, current.title)}
+               instance={props.request.id}
+               header={header()}
+-              body={(option) => (
+-                <Show when={option === "always"} fallback={presentationBody()}>
++              body={(option, expanded) => (
++                <Show when={option === "always"} fallback={presentationBody(expanded)}>
+                   <box paddingLeft={1} gap={1}>
+                     <For each={permissionAlwaysLines(props.request)}>
+                       {(line, index) => <text fg={index() === 0 ? theme.text.muted : theme.text.base}>{line}</text>}
+@@ -412,7 +415,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
+   group?: string
+   choicesLabel?: string
+   header?: JSX.Element
+-  body: JSX.Element | ((option: keyof T) => JSX.Element)
++  body: JSX.Element | ((option: keyof T, expanded: boolean) => JSX.Element)
+   options: T
+   escapeKey?: keyof T
+   fullscreen?: boolean
+@@ -536,7 +539,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
+             {props.header}
+           </box>
+         </Show>
+-        {typeof props.body === "function" ? props.body(store.selected) : props.body}
++        {typeof props.body === "function" ? props.body(store.selected, store.expanded) : props.body}
+       </box>
+       <box
+         flexDirection={narrow() ? "column" : "row"}
+diff --git a/packages/tui/src/routes/session/render-context.tsx b/packages/tui/src/routes/session/render-context.tsx
+index 89e43576b2..27becd076f 100644
+--- a/packages/tui/src/routes/session/render-context.tsx
++++ b/packages/tui/src/routes/session/render-context.tsx
+@@ -12,8 +12,10 @@ import type { GroupKind } from "./grouping/session"
+ export type PendingAction = "steer" | "queue" | "cancel"
+ 
+ export const context = createContext<{
+-  /** Content width: terminal width minus vertical tabs, sidebar, and padding. */
++  /** Available conversation width after panels, padding, and the optional cap. */
+   width: number
++  /** Terminal-equivalent width for breakpoints written against terminal width. */
++  breakpointWidth?: () => number
+   /**
+    * Shared reactive terminal size. Transcript-row components must read this
+    * instead of calling useTerminalDimensions(), which registers one renderer
+diff --git a/packages/tui/test/config-v2.test.tsx b/packages/tui/test/config-v2.test.tsx
+index 157d3060a0..fc68ca60c6 100644
+--- a/packages/tui/test/config-v2.test.tsx
++++ b/packages/tui/test/config-v2.test.tsx
+@@ -6,9 +6,60 @@ import { resolve, ConfigProvider, Info, useConfig, type Interface } from "../src
+ import { settings } from "../src/component/dialog-config"
+ import { TuiKeybind } from "../src/config/keybind"
+ import { CommandMap, Definitions } from "../src/config/v1/keybind"
++import { createAppFixture } from "./fixture/app"
+ 
+ const decodeInfo = Schema.decodeUnknownSync(Info)
+ 
++test("validates an optional session width of at least 80 whole cells", () => {
++  const options = { terminalSuspend: true }
++  expect(resolve(decodeInfo({ session: { max_width: 100 } }), options).session.max_width).toBe(100)
++  expect(resolve(decodeInfo({}), options).session.max_width).toBeUndefined()
++  for (const max_width of [79, 0, 100.5]) {
++    expect(() => decodeInfo({ session: { max_width } })).toThrow()
++  }
++})
++
++test("lists the width cap after the scrollbar in Session settings", () => {
++  const scrollbar = settings.findIndex((setting) => setting.path.join(".") === "session.scrollbar")
++  const setting = settings[scrollbar + 1]
++  expect(setting).toMatchObject({
++    title: "Max width",
++    category: "Session",
++    path: ["session", "max_width"],
++    description: "Cap and center the conversation column",
++    values: [undefined, 80, 100, 120, 160],
++  })
++  expect(setting.format?.(undefined)).toBe("off")
++  expect(setting.format?.(110)).toBe("110 cells")
++})
++
++test.each([
++  [110, "right", 120],
++  [110, "left", 100],
++  [200, "left", 160],
++  [200, "right", undefined],
++  [160, "right", undefined],
++] as const)("cycles a width of %i to the %s", async (max_width, direction, expected) => {
++  await using setup = await createAppFixture({
++    config: {
++      animations: false,
++      session: { max_width, scrollbar: true },
++      keybinds: { "opencode.settings": "f7" },
++    },
++  })
++  await setup.waitForFrame((frame) => frame.includes("commands"))
++  setup.mockInput.pressKey("F7")
++  await setup.waitForFrame((frame) => frame.includes("Settings"))
++  await setup.mockInput.typeText("Max width")
++  await setup.waitForFrame((frame) => frame.includes("Max width") && frame.includes(`${max_width} cells`))
++  setup.mockInput.pressArrow(direction)
++  await setup.waitFor(() => setup.config().session?.max_width === expected)
++  expect(setup.config().session).toEqual({
++    scrollbar: true,
++    ...(expected === undefined ? {} : { max_width: expected }),
++  })
++})
++
+ test("validates the explicit diff source defaults", () => {
+   for (const source of ["branch", "committed", "working", "turn"] as const) {
+     expect(decodeInfo({ diffs: { source } })).toEqual({ diffs: { source } })
+diff --git a/packages/tui/test/fixture/session.ts b/packages/tui/test/fixture/session.ts
+new file mode 100644
+index 0000000000..1d228fbd23
+--- /dev/null
++++ b/packages/tui/test/fixture/session.ts
+@@ -0,0 +1,173 @@
++import { TextareaRenderable } from "@opentui/core"
++import type { FileDiffInfo, FormInfo, PermissionRequest, SessionInfo, SessionMessageAssistant } from "@opencode/client"
++import type { Config } from "../../src/config"
++import { createAppFixture } from "./app"
++import { directory, json } from "./tui-client"
++
++const files = Array.from({ length: 4 }, (_, index) => ({
++  file: `src/file0${index}.txt`,
++  status: "modified",
++  additions: 1,
++  deletions: 1,
++  patch: [
++    `--- a/src/file0${index}.txt`,
++    `+++ b/src/file0${index}.txt`,
++    "@@ -1,30 +1,30 @@",
++    `-before ${index}`,
++    `+after ${index}`,
++    ...Array.from({ length: 29 }, (_, line) => ` context ${index}-${line}`),
++    "",
++  ].join("\n"),
++})) satisfies FileDiffInfo[]
++
++export async function createSessionFixture(
++  state: string,
++  input: {
++    width?: number
++    height?: number
++    session?: Config.Info["session"]
++    tabs?: Config.Info["tabs"]
++    diffs?: Config.Info["diffs"]
++    keybinds?: Config.Info["keybinds"]
++    permission?: boolean | "edit"
++    form?: boolean
++    assistant?: Pick<SessionMessageAssistant, "content" | "cost" | "tokens">
++  } = {},
++) {
++  // Drafts survive app disposal in memory, so each production app needs its own session identity.
++  const session = {
++    id: `ses_panel_${crypto.randomUUID()}`,
++    title: "Panel fixture",
++    projectID: "proj_panel",
++    location: { directory },
++    agent: "build",
++    model: { providerID: "fixture", id: "model" },
++    cost: input.assistant?.cost ?? 0,
++    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
++    time: { created: 1, updated: 12 },
++  } satisfies SessionInfo
++  const permission = {
++    id: `per_panel_${crypto.randomUUID()}`,
++    sessionID: session.id,
++    ...(input.permission === "edit"
++      ? { action: "edit", resources: [files[0].file], metadata: { diff: files[0].patch } }
++      : { action: "shell", resources: ["echo permission-fixture"] }),
++  } satisfies PermissionRequest
++  const form = {
++    id: `frm_panel_${crypto.randomUUID()}`,
++    sessionID: session.id,
++    title: "Panel form fixture",
++    fields: [
++      {
++        key: "target",
++        type: "string",
++        title: "Target",
++        options: [{ value: "staging", label: "Staging" }],
++        custom: true,
++        default: "answer",
++      },
++    ],
++  } satisfies FormInfo
++  const location = { directory, project: { id: session.projectID, directory, canonical: directory } }
++  const requests = {
++    base: [] as URL[],
++    diff: [] as URL[],
++    prompt: [] as unknown[],
++    permission: [] as unknown[],
++    form: [] as unknown[],
++  }
++  const setup = await createAppFixture({
++    width: input.width ?? 160,
++    height: input.height ?? 36,
++    state,
++    args: { sessionID: session.id },
++    config: {
++      animations: false,
++      tabs: input.tabs ?? { enabled: false },
++      session: { sidebar: "hide", ...input.session },
++      // Keep patch geometry stable while testing host presentation changes, not split/unified diff layout.
++      diffs: { tree: false, view: "unified", ...input.diffs },
++      keybinds: { "diff.open": "f6", ...input.keybinds },
++    },
++    fetch: async (url, request) => {
++      if (url.pathname === "/api/location") return json(location)
++      if (url.pathname === "/api/fs/list") return json({ location, data: [] })
++      if (url.pathname === "/api/agent")
++        return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
++      if (url.pathname === "/api/model")
++        return json({
++          location,
++          data: [{ id: "model", providerID: "fixture", name: "Model", variants: [], limit: { context: 100_000 } }],
++        })
++      if (url.pathname === "/api/provider") return json({ location, data: [{ id: "fixture", name: "Fixture" }] })
++      if (url.pathname === "/api/vcs") return json({ location, data: { branch: { current: "panel", default: "v2" } } })
++      if (url.pathname === "/api/vcs/base") {
++        requests.base.push(url)
++        return json({ location, data: { name: "v2", ref: "refs/heads/v2", source: "default" } })
++      }
++      if (url.pathname === "/api/vcs/diff") {
++        requests.diff.push(url)
++        return json({ location, data: files })
++      }
++      if (url.pathname === `/api/session/${session.id}`) return json({ data: session })
++      if (url.pathname === `/api/session/${session.id}/message`)
++        return json({
++          data: [
++            ...Array.from({ length: 12 }, (_, index) => ({
++              id: `msg_panel_${String(index).padStart(2, "0")}`,
++              type: "user",
++              text: `Transcript item ${index}`,
++              time: { created: index + 1 },
++            })),
++            ...(input.assistant
++              ? [
++                  {
++                    ...input.assistant,
++                    id: "msg_panel_assistant",
++                    type: "assistant",
++                    agent: session.agent,
++                    model: session.model,
++                    time: { created: 13, completed: 14 },
++                  } satisfies SessionMessageAssistant,
++                ]
++              : []),
++          ].toReversed(),
++          cursor: {},
++        })
++      if (url.pathname === `/api/session/${session.id}/inbox`) return json({ data: [] })
++      if (url.pathname === `/api/session/${session.id}/permission`)
++        return json({ data: input.permission ? [permission] : [] })
++      if (url.pathname === `/api/session/${session.id}/form`) return json({ data: input.form ? [form] : [] })
++      if (url.pathname === `/api/session/${session.id}/prompt`) {
++        requests.prompt.push(await request.json())
++        return json({ data: {} })
++      }
++      if (url.pathname === `/api/session/${session.id}/permission/${permission.id}/reply`) {
++        requests.permission.push(await request.json())
++        return new Response(null, { status: 204 })
++      }
++      if (url.pathname === `/api/session/${session.id}/form/${form.id}/reply`) {
++        requests.form.push(await request.json())
++        return new Response(null, { status: 204 })
++      }
++      return undefined
++    },
++  })
++  return { ...setup, requests, form }
++}
++
++export type AppFixture = Awaited<ReturnType<typeof createAppFixture>>
++
++export async function ready(setup: AppFixture) {
++  await setup.ready
++  await setup.waitForFrame((frame) => frame.includes("Transcript item 11") && frame.includes("Build · Model Fixture"), {
++    maxPasses: 120,
++  })
++  await setup.waitFor(() => setup.renderer.currentFocusedEditor instanceof TextareaRenderable)
++}
++
++export function node(setup: AppFixture, id: string) {
++  const result = setup.renderer.root.findDescendantById(id)
++  if (!result) throw new Error(`Missing renderable: ${id}\n${setup.captureCharFrame()}`)
++  return result
++}
+diff --git a/packages/tui/test/session-width.test.tsx b/packages/tui/test/session-width.test.tsx
+new file mode 100644
+index 0000000000..c42ad635f7
+--- /dev/null
++++ b/packages/tui/test/session-width.test.tsx
+@@ -0,0 +1,149 @@
++import { expect, test } from "bun:test"
++import { DiffRenderable, ScrollBoxRenderable, type Renderable } from "@opentui/core"
++import { tmpdir } from "./fixture/fixture"
++import { createSessionFixture, node, ready, type AppFixture } from "./fixture/session"
++
++function layout(setup: AppFixture) {
++  const scroll = node(setup, "msg_panel_11").parent
++  if (!(scroll instanceof ScrollBoxRenderable) || !scroll.parent?.parent) throw new Error("Missing session column")
++  const column = scroll.parent.parent
++  const dock = column.getChildren().at(-1)
++  if (!dock) throw new Error("Missing prompt dock")
++  return { scroll, column, dock }
++}
++
++function horizontal(node: { x: number; width: number }) {
++  return [node.x, node.width]
++}
++
++test.each([false, true])("live width changes restore uncapped layout with scrollbar %s", async (scrollbar) => {
++  await using state = await tmpdir()
++  await using setup = await createSessionFixture(state.path, {
++    height: 24,
++    session: scrollbar ? { scrollbar } : undefined,
++    keybinds: { "opencode.settings": "f7" },
++  })
++  await ready(setup)
++  const { scroll, column, dock } = layout(setup)
++  const uncapped = [2, scrollbar ? 153 : 156]
++  expect(horizontal(column)).toEqual([0, 160])
++  expect(horizontal(scroll)).toEqual([2, 156])
++  expect(horizontal(scroll.content)).toEqual(uncapped)
++  expect(horizontal(dock)).toEqual([2, 156])
++
++  const top = scroll.scrollTop
++  expect(top).toBeGreaterThan(0)
++  await setup.mockMouse.scroll(column.x, dock.y, "up")
++  await setup.flush()
++  expect(scroll.scrollTop).toBe(top)
++
++  setup.mockInput.pressKey("F7")
++  await setup.waitForFrame((frame) => frame.includes("Settings"))
++  await setup.mockInput.typeText("Max width")
++  await setup.waitForFrame((frame) => /Max width\s+off/.test(frame))
++  setup.mockInput.pressEnter()
++  await setup.waitFor(() => setup.config().session?.max_width === 80 && dock.width === 80)
++  expect(horizontal(scroll.content)).toEqual([40, 80])
++  expect(horizontal(dock)).toEqual([40, 80])
++
++  setup.mockInput.pressArrow("left")
++  await setup.waitFor(() => setup.config().session?.max_width === undefined && dock.width === 156)
++  expect(setup.config().session).toEqual({ sidebar: "hide", ...(scrollbar ? { scrollbar } : {}) })
++  expect(horizontal(scroll.content)).toEqual(uncapped)
++  expect(horizontal(dock)).toEqual([2, 156])
++  setup.mockInput.pressEscape()
++  await setup.waitForFrame((frame) => !frame.includes("Settings"))
++  const restoredTop = scroll.scrollTop
++  expect(restoredTop).toBeGreaterThan(0)
++  await setup.mockMouse.scroll(column.x, dock.y, "up")
++  await setup.flush()
++  expect(scroll.scrollTop).toBe(restoredTop)
++})
++
++test("a 100-cell cap aligns the transcript and dock and stops binding at 80 columns", async () => {
++  await using state = await tmpdir()
++  await using setup = await createSessionFixture(state.path, { session: { max_width: 100 } })
++  await ready(setup)
++  const { scroll, dock } = layout(setup)
++  expect(horizontal(scroll)).toEqual([2, 156])
++  expect(horizontal(scroll.content)).toEqual([30, 100])
++  expect(horizontal(dock)).toEqual([30, 100])
++
++  setup.resize(80, 36)
++  await setup.waitFor(() => dock.width === 76)
++  expect(horizontal(scroll.content)).toEqual([2, 76])
++  expect(horizontal(dock)).toEqual([2, 76])
++})
++
++test("the capped scrollbar overlays and wheel input in either margin scrolls the transcript", async () => {
++  await using state = await tmpdir()
++  await using setup = await createSessionFixture(state.path, {
++    height: 24,
++    session: { max_width: 100, scrollbar: true },
++  })
++  await ready(setup)
++  const { scroll, dock } = layout(setup)
++  expect(horizontal(scroll.content)).toEqual([30, 100])
++  expect(horizontal(dock)).toEqual([30, 100])
++  expect(horizontal(scroll.viewport)).toEqual(horizontal(scroll))
++  expect(scroll.verticalScrollBar.visible).toBe(true)
++  expect(scroll.verticalScrollBar.x + scroll.verticalScrollBar.width).toBe(scroll.x + scroll.width)
++
++  const bottom = scroll.scrollTop
++  scroll.scrollTo(bottom - 2)
++  await setup.flush()
++  const before = scroll.scrollTop
++  expect(before).toBeGreaterThanOrEqual(6)
++  expect(before).toBeLessThan(bottom)
++  await setup.mockMouse.scroll(scroll.viewport.x + 2, scroll.viewport.y + 1, "up")
++  await setup.waitFor(() => scroll.scrollTop < before)
++  const afterTranscript = scroll.scrollTop
++  expect(afterTranscript).toBe(before - 3)
++  await setup.mockMouse.scroll(scroll.x + 2, dock.y + 1, "up")
++  await setup.waitFor(() => scroll.scrollTop < afterTranscript)
++  expect(scroll.scrollTop).toBe(afterTranscript - 3)
++  const jump = node(setup, "session-jump-to-latest")
++  expect(jump.x + jump.width).toBe(dock.x + dock.width)
++})
++
++function findDiff(root: Renderable): DiffRenderable | undefined {
++  if (root instanceof DiffRenderable) return root
++  return root.getChildren().map(findDiff).find(Boolean)
++}
++
++test("auto edit diffs use the cap only while the permission is docked", async () => {
++  await using state = await tmpdir()
++  await using setup = await createSessionFixture(state.path, {
++    session: { max_width: 100 },
++    permission: "edit",
++    diffs: { view: "auto" },
++  })
++  await setup.waitForFrame((frame) => frame.includes("Permission required") && frame.includes("file00.txt"))
++  const view = () => findDiff(node(setup, "session.permission"))?.view
++  expect(view()).toBe("unified")
++  setup.mockInput.pressKey("f", { ctrl: true })
++  await setup.waitFor(() => view() === "split")
++  setup.mockInput.pressKey("f", { ctrl: true })
++  await setup.waitFor(() => view() === "unified")
++})
++
++test("the prompt footer fits an 80-cell dock on a 250-cell terminal", async () => {
++  await using state = await tmpdir()
++  await using setup = await createSessionFixture(state.path, {
++    width: 250,
++    session: { max_width: 80 },
++    assistant: {
++      content: [{ type: "text", text: "Ready to continue." }],
++      tokens: { input: 2800, output: 200, reasoning: 0, cache: { read: 0, write: 0 } },
++      cost: 0.12,
++    },
++  })
++  await ready(setup)
++  const { dock } = layout(setup)
++  expect(horizontal(dock)).toEqual([85, 80])
++  const footer = setup.captureCharFrame().split("\n").slice(dock.y, dock.y + dock.height)
++  const status = footer.find((line) => line.includes("commands"))
++  expect(status).toContain("3.0K (3%) · $0.12")
++  expect(status?.slice(0, dock.x).trim()).toBe("")
++  expect(status?.slice(dock.x + dock.width).trim()).toBe("")
++})
+-- 
+2.50.1 (Apple Git-155)
+

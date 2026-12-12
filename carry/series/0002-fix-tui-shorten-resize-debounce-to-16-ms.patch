@@ -1,0 +1,25 @@
+From 5a144a92fd4ce9d35ced3c865ec3969e74d2e514 Mon Sep 17 00:00:00 2001
+From: cwahn <80148667+cwahn@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 16:05:36 +0900
+Subject: [PATCH 2/3] fix(tui): shorten resize debounce to 16 ms
+
+---
+ packages/tui/src/app.tsx | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/packages/tui/src/app.tsx b/packages/tui/src/app.tsx
+index 5cfb935982..1e03960f16 100644
+--- a/packages/tui/src/app.tsx
++++ b/packages/tui/src/app.tsx
+@@ -257,6 +257,8 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
+       const options = {
+         externalOutputMode: "passthrough",
+         targetFps: 60,
++        // tmux shows the stale frame at the new size until we repaint; OpenTUI's 100 ms default makes that visible.
++        debounceDelay: 16,
+         gatherStats: false,
+         exitOnCtrlC: false,
+         useKittyKeyboard: {},
+-- 
+2.50.1 (Apple Git-155)
+

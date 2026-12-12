@@ -1,0 +1,17 @@
+# opencode — local build
+
+Unofficial macOS (arm64) build of [OpenCode](https://github.com/anomalyco/opencode): each upstream release plus the changes below.
+
+## Modifications
+
+- **`session.max_width`**: caps and centers the conversation (transcript and prompt) at N terminal cells; unset keeps the upstream layout.
+- **Faster resize redraw**: the TUI redraws 16 ms after a terminal resize instead of OpenTUI's 100 ms default.
+- **Update provider (`update_provider`)**: `/update` and `opencode upgrade` install this patched build instead of the stock release, and fail rather than fall back to stock.
+
+## How it works
+
+- `carry/series/` holds the patches; `carry/BASE` is the release they were made against.
+- `.github/workflows/local-build.yml` applies them to an upstream release, runs the tests, builds `opencode v<version>+local`, and attests the binary.
+- `carry/opencode-rebuild` is the local update provider. OpenCode's own update check calls it. It starts a build here when a new release appears, downloads and verifies the result, and installs it only when you run `/update`.
+
+`session.max_width` is proposed upstream in [anomalyco/opencode#25142](https://github.com/anomalyco/opencode/issues/25142).
