@@ -17,6 +17,7 @@ await Effect.runPromise(
       apply: () => Effect.die("Manual upgrades must not apply TUI updates"),
       removal: () => undefined,
       managed: () => Effect.succeed(undefined),
+      provider: () => Effect.succeed(process.env.UPGRADE_TEST_PROVIDER),
       method: () =>
         Effect.sync(() => {
           record("method")
