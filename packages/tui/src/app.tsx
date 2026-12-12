@@ -259,6 +259,8 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
       const options = {
         externalOutputMode: "passthrough",
         targetFps: 60,
+        // tmux shows the stale frame at the new size until we repaint; OpenTUI's 100 ms default makes that visible.
+        debounceDelay: 16,
         gatherStats: false,
         exitOnCtrlC: false,
         useKittyKeyboard: {},
