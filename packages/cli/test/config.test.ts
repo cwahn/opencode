@@ -34,6 +34,10 @@ test("generates reusable keybind schemas and preserves descriptions and numeric 
     ["schema", "properties", "attention", "anyOf", 0, "properties", "volume", "anyOf", 0],
     { type: "number", minimum: 0, maximum: 1 },
   )
+  expect(document).toHaveProperty(
+    ["schema", "properties", "session", "anyOf", 0, "properties", "max_width", "anyOf", 0],
+    { type: "integer", minimum: 80, maximum: Number.MAX_SAFE_INTEGER },
+  )
 })
 
 test("includes the published schema when creating cli.json", async () => {
@@ -580,6 +584,30 @@ test("updates a config draft while preserving JSONC comments", async () => {
     },
   })
   expect(await Bun.file(path.join(directory.path, "cli.json")).text()).toContain("// Keep this comment")
+})
+
+test("removes the session width property without rewriting the rest of the JSONC", async () => {
+  await using directory = await tmpdir()
+  const file = path.join(directory.path, "cli.json")
+  await Bun.write(
+    file,
+    '{\n  "session": {\n    // Keep the scrollbar\n    "scrollbar": true,\n    "max_width": 110\n  }\n}\n',
+  )
+
+  const config = await run(
+    directory.path,
+    Effect.gen(function* () {
+      const service = yield* Config.Service
+      return yield* service.update((draft) => {
+        delete draft.session?.max_width
+      })
+    }),
+  )
+
+  expect(config.session).toEqual({ scrollbar: true })
+  const text = await Bun.file(file).text()
+  expect(text).toContain("// Keep the scrollbar")
+  expect(text).not.toContain("max_width")
 })
 
 async function waitForFile(file: string, exited: Promise<number>, stderr: Promise<string>, timeoutMs = 20_000) {

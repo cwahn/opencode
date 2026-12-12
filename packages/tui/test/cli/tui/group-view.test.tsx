@@ -384,6 +384,7 @@ function mount(input: {
             <context.Provider
               value={{
                 width: 40,
+                breakpointWidth: () => 40,
                 terminal: { width: 40, height: 24 },
                 sessionID: "fixture",
                 anchors: input.anchors,

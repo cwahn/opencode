@@ -79,6 +79,7 @@ function LinkClicksStory(props: { context: Plugin.Context }) {
           get width() {
             return width()
           },
+          breakpointWidth: () => dimensions().width,
           get terminal() {
             return dimensions()
           },
