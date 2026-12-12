@@ -293,6 +293,7 @@ export function Session(props: {
   const dimensions = useTerminalDimensions()
   const thinkingMode = createMemo<ThinkingMode>(() => config.session?.thinking ?? "hide")
   const showScrollbar = createMemo(() => config.session?.scrollbar ?? false)
+  const maxWidth = createMemo(() => config.session?.max_width)
   const markdownMode = createMemo(() => config.session?.markdown ?? "rendered")
   const diffWrapMode = createMemo(() => config.diffs?.wrap ?? "word")
   const groupExploration = createMemo(() => config.session?.grouping !== "none")
@@ -318,7 +319,17 @@ export function Session(props: {
     enabled: () => props.sidebarVisible && dimensions().width - props.verticalTabsWidth <= 120 && !disabled(),
     commands: [{ bind: "escape,ctrl+c", title: "Close sidebar", group: "Session", run: props.onToggleSidebar }],
   }))
-  const contentWidth = createMemo(() => (props.width ?? dimensions().width - props.verticalTabsWidth) - 4)
+  const contentWidth = createMemo(() => {
+    const cap = maxWidth()
+    const available = (props.width ?? dimensions().width - props.verticalTabsWidth) - 4
+    return cap === undefined ? available : Math.min(cap, available)
+  })
+  const transcriptContent = createMemo<JSX.IntrinsicElements["scrollbox"]["contentOptions"]>(() => {
+    const cap = maxWidth()
+    return cap === undefined
+      ? { layoutMode: "list", width: undefined, minWidth: "100%", maxWidth: "100%", alignSelf: "flex-start" }
+      : { layoutMode: "list", width: "100%", minWidth: 0, maxWidth: cap, alignSelf: "center" }
+  })
   const models = createMemo(() => data.location.model.list(location()) ?? [])
 
   const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
@@ -388,9 +399,10 @@ export function Session(props: {
 
   createEffect(
     on(
-      () => [dimensions().width, dimensions().height, props.verticalTabsWidth] as const,
-      (_, previous) => {
+      () => [dimensions().width, dimensions().height, props.verticalTabsWidth, maxWidth()] as const,
+      (current, previous) => {
         if (!previous) return
+        if (previous[3] !== current[3]) windowTranscript()
         clearMessageNavigation()
         if (scroll && !scroll.isDestroyed) updateAwayFromBottom()
       },
@@ -444,6 +456,11 @@ export function Session(props: {
   let sent = false
   let restored = false
   let scroll: ScrollBoxRenderable
+  function forwardMarginScroll(event: MouseEvent) {
+    if (event.target !== event.currentTarget || !scroll || scroll.isDestroyed) return
+    event.stopPropagation()
+    scroll.processMouseEvent(new MouseEvent(scroll, event))
+  }
   createEffect(() => {
     if (restored || !synced() || !rowsSynced() || !scroll || scroll.isDestroyed) return
     restored = true
@@ -1812,6 +1829,7 @@ export function Session(props: {
         get width() {
           return contentWidth()
         },
+        breakpointWidth: () => (maxWidth() === undefined ? dimensions().width : contentWidth() + 4),
         terminal: {
           get width() {
             return terminalWidth()
@@ -1859,6 +1877,7 @@ export function Session(props: {
           paddingBottom={1}
           paddingLeft={dimensions().width < 44 ? 1 : 2}
           paddingRight={dimensions().width < 44 ? 1 : 2}
+          onMouseScroll={maxWidth() === undefined ? undefined : forwardMarginScroll}
         >
           <Show when={session()}>
             <box flexGrow={1} minHeight={0} position="relative">
@@ -1870,9 +1889,11 @@ export function Session(props: {
                   scroll.content.on("resize", contentResized)
                 }}
                 viewportOptions={{
+                  paddingLeft: maxWidth() !== undefined && showScrollbar() ? 1 : 0,
                   paddingRight: showScrollbar() ? 1 : 0,
                 }}
                 verticalScrollbarOptions={{
+                  position: maxWidth() === undefined ? "relative" : "absolute",
                   paddingLeft: 1,
                   visible: showScrollbar(),
                   trackOptions: {
@@ -1883,7 +1904,7 @@ export function Session(props: {
                 stickyScroll={!navigationMessage() && !navigationSlack()}
                 stickyStart="bottom"
                 // Rows never grow or shrink, so a change to one row lays out only that row.
-                contentOptions={{ layoutMode: "list" }}
+                contentOptions={transcriptContent()}
                 flexGrow={1}
                 scrollAcceleration={scrollAcceleration()}
                 onMouseScroll={(event) => {
@@ -1914,7 +1935,15 @@ export function Session(props: {
                 </Show>
               </scrollbox>
             </box>
-            <box height={1} flexShrink={0} flexDirection="row" justifyContent="flex-end">
+            <box
+              height={1}
+              flexShrink={0}
+              flexDirection="row"
+              justifyContent="flex-end"
+              width="100%"
+              alignSelf="center"
+              maxWidth={maxWidth() ?? "100%"}
+            >
               <Show when={firstJump()}>
                 <text fg={theme.text.feedback.info.base}>Loading session history…</text>
               </Show>
@@ -1934,7 +1963,7 @@ export function Session(props: {
                 </box>
               </Show>
             </box>
-            <box flexShrink={0}>
+            <box flexShrink={0} width="100%" alignSelf="center" maxWidth={maxWidth() ?? "100%"}>
               <Show when={!composer.open && !disabled() && queuedPrompts().length > 0}>
                 <QueuedPromptDock prompts={queuedPrompts()} onOpen={openQueuedPrompts} />
               </Show>
