@@ -1,0 +1,155 @@
+name: local-build
+run-name: local-build v${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Upstream version without v or +local
+        required: true
+        type: string
+
+concurrency: { group: 'local-build-${{ inputs.version }}', cancel-in-progress: false }
+permissions: {}
+
+jobs:
+  build:
+    runs-on: macos-26
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.version.outputs.artifact }}
+    steps:
+      - name: Validate version and dispatch ref
+        id: version
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version" >&2; exit 1; }
+          [[ "$GITHUB_REF" == refs/heads/local-build ]] || { echo "Dispatch on local-build" >&2; exit 1; }
+          printf 'ref=refs/tags/v%s\nartifact=opencode-%s+local-darwin-arm64\n' "$VERSION" "$VERSION" >> "$GITHUB_OUTPUT"
+          printf 'VERSION=%s\n' "$VERSION" >> "$GITHUB_ENV"
+
+      - name: Check out upstream
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: anomalyco/opencode
+          ref: ${{ steps.version.outputs.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out carry at the dispatched commit
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          path: carry-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Apply carry
+        shell: bash
+        run: |
+          base=$(cat carry-src/carry/BASE)
+          [[ "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid carry BASE" >&2; exit 1; }
+          git fetch --depth=1 origin "refs/tags/v${base}:refs/tags/v${base}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git am -3 carry-src/carry/series/*.patch; then
+            {
+              echo '### Carry failed to apply'
+              echo '```diff'
+              git am --show-current-patch=diff | head -60 || true
+              echo '```'
+              echo 'Unmerged files:'
+              echo '```'
+              git diff --name-only --diff-filter=U
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - uses: ./.github/actions/setup-bun
+
+      - name: Verify Bun version
+        shell: bash
+        run: |
+          expected=$(node -p "require('./package.json').packageManager.split('@')[1]")
+          actual=$(bun --version)
+          [[ "$actual" == "$expected" ]] || { echo "Expected Bun $expected, got $actual" >&2; exit 1; }
+          printf 'BUN_COMPILE_RELEASE=bun-v%s\n' "$actual" >> "$GITHUB_ENV"
+
+      - name: Typecheck and test
+        shell: bash
+        run: |
+          bun run --cwd packages/tui typecheck
+          (
+            cd packages/tui
+            tests=()
+            for file in ./test/session-width.test.tsx ./test/config-v2.test.tsx; do
+              if [[ -f "$file" ]]; then tests+=("$file"); fi
+            done
+            if ((${#tests[@]})); then bun test "${tests[@]}"; fi
+          )
+          (
+            cd packages/cli
+            tests=(./test/config.test.ts)
+            while IFS= read -r -d '' file; do tests+=("$file"); done < <(
+              find ./test -type f \( -iname '*updat*.test.ts' -o -iname '*updat*.test.tsx' \
+                -o -iname '*upgrad*.test.ts' -o -iname '*upgrad*.test.tsx' \) -print0
+            )
+            bun test "${tests[@]}"
+          )
+
+      - name: Build darwin-arm64
+        working-directory: packages/cli
+        shell: bash
+        run: |
+          OPENCODE_CHANNEL=latest OPENCODE_VERSION="$VERSION+local" OPENCODE_TARGET=darwin-arm64 \
+            bun run script/build.ts --skip-install
+
+      - name: Verify and package binary
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/local-build"
+          cp packages/cli/dist/cli-darwin-arm64/bin/opencode "$RUNNER_TEMP/local-build/opencode"
+          cd "$RUNNER_TEMP/local-build"
+          actual=$(./opencode --version)
+          [[ "$actual" == "opencode v$VERSION+local" ]] || { echo "Unexpected version: $actual" >&2; exit 1; }
+          shasum -a 256 opencode > opencode.sha256
+          zip -q opencode.zip opencode opencode.sha256
+
+      - name: Upload binary and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.version.outputs.artifact }}
+          path: ${{ runner.temp }}/local-build/opencode.zip
+          retention-days: 90
+          if-no-files-found: error
+
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      attestations: write
+      actions: read
+      contents: read
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/local-build
+
+      - name: Verify checksum
+        shell: bash
+        working-directory: ${{ runner.temp }}/local-build
+        run: |
+          unzip -q opencode.zip
+          shasum -a 256 -c opencode.sha256
+
+      - name: Attest binary
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/local-build/opencode

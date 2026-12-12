@@ -1,0 +1,588 @@
+#!/usr/bin/python3 -I
+"""Protocol 1 provider for the local-build branch."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from uuid import uuid4
+import zipfile
+
+
+GH = "/opt/homebrew/bin/gh"
+REPO = "cwahn/opencode"
+WORKFLOW = "local-build.yml"
+BRANCH = "local-build"
+REF = "refs/heads/" + BRANCH
+LABEL = "com.chanwooahn.opencode-rebuild"
+CACHE_TTL = 10 * 60
+PENDING_TTL = 15 * 60
+CORE = r"[0-9]+\.[0-9]+\.[0-9]+"
+SHA256 = r"[0-9a-f]{64}"
+BIN = "opencode"
+SUMS = BIN + ".sha256"
+
+
+class Problem(Exception):
+    pass
+
+
+class NotFound(Problem):
+    pass
+
+
+class StatusDeadline(Exception):
+    pass
+
+
+def short(error):
+    return " ".join(str(error).split())[:240] or type(error).__name__
+
+
+def core_version(value):
+    if not isinstance(value, str) or not re.fullmatch(CORE + r"(?:\+local)?", value):
+        raise Problem("invalid OpenCode version")
+    return value.removesuffix("+local")
+
+
+def local_version(value):
+    if core_version(value) + "+local" != value:
+        raise Problem("expected an x.y.z+local version")
+    return value
+
+
+def parse_release(data):
+    if not isinstance(data, dict) or not isinstance(data.get("metadata"), dict):
+        raise Problem("incomplete upstream release information")
+    version, package = data.get("version"), data["metadata"].get("package")
+    if not isinstance(package, str) or not package or not isinstance(version, str) or not re.fullmatch(CORE, version):
+        raise Problem("invalid upstream release information")
+    return version
+
+
+def result(state, latest=None, version=None, message=None, url=None):
+    return dict(protocol=1, state=state, latest=latest, version=version, message=message, url=url)
+
+
+def cached_status(state):
+    snapshot = state.get("status")
+    if (
+        isinstance(snapshot, dict)
+        and snapshot.keys() == result("idle").keys()
+        and snapshot["protocol"] == 1
+        and snapshot["state"] in ("ready", "building", "failed", "idle", "error")
+        and all(snapshot[key] is None or isinstance(snapshot[key], str)
+                for key in ("latest", "version", "message", "url"))
+    ):
+        return snapshot
+    return result("building", message="provider busy")
+
+
+def newest_run(runs, latest, head):
+    matches = (
+        run for run in runs
+        if run["head_sha"] == head and run["display_title"] == f"local-build v{latest}"
+    )
+    return max(matches, key=lambda run: (run["created_at"], run["id"]), default=None)
+
+
+def run_state(run):
+    if run is None:
+        return "absent"
+    if run["status"] != "completed":
+        return "building"
+    return "success" if run["conclusion"] == "success" else "failed"
+
+
+def run_key(run):
+    return f'{run["id"]}/{run.get("run_attempt", 1)}'
+
+
+def dispatch_decision(pending, now, missing_artifact_run=None):
+    """Return wait, fail, initial, retry, or artifact for one (version, head)."""
+    if missing_artifact_run is not None:
+        previous = pending.get("artifact_run")
+        if previous is None:
+            return "artifact"
+        if previous != missing_artifact_run:
+            return "fail"
+        return "wait" if now - pending["at"] < PENDING_TTL else "fail"
+    if not pending:
+        return "initial"
+    if now - pending["at"] < PENDING_TTL:
+        return "wait"
+    return "fail" if pending.get("artifact_run") or pending.get("attempts", 0) >= 2 else "retry"
+
+
+def artifact_name(version):
+    return f"opencode-{version}-darwin-arm64"
+
+
+def artifact_available(artifacts, name, now):
+    return any(
+        item["name"] == name
+        and not item["expired"]
+        and datetime.fromisoformat(item["expires_at"].replace("Z", "+00:00")) > now
+        for item in artifacts
+    )
+
+
+def gh(*args, timeout=2):
+    env = dict(os.environ, GH_NO_UPDATE_NOTIFIER="1", GH_NO_EXTENSION_UPDATE_NOTIFIER="1",
+               GH_PROMPT_DISABLED="1", GH_HOST="github.com")
+    try:
+        proc = subprocess.run([GH, *args], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=timeout, check=False)
+    except FileNotFoundError:
+        raise Problem("gh unavailable") from None
+    except subprocess.TimeoutExpired:
+        raise Problem("gh request timed out") from None
+    if proc.returncode:
+        err = proc.stderr.lower()
+        if "http 404" in err:
+            raise NotFound("GitHub resource not found")
+        if any(text in err for text in ("http 401", "http 403", "gh auth", "authenticate", "credentials")):
+            raise Problem("gh auth unavailable")
+        if args[0] == "attestation":
+            raise Problem("GitHub artifact attestation verification failed")
+        if args[0] == "run":
+            raise Problem("GitHub artifact download failed")
+        raise Problem("gh request failed; check network and GitHub access")
+    return proc.stdout
+
+
+def api(endpoint):
+    return json.loads(gh("api", "--method", "GET", endpoint))
+
+
+def upstream_latest(current):
+    # v2.5.1 updater.ts uses the npm distribution for curl installs.
+    url = "https://opencode.ai/update/api/latest/cli/npm?" + urlencode({"current": current})
+    request = Request(url, headers={"User-Agent": f"opencode/latest/{current}/cli", "Accept": "application/json"})
+    try:
+        with urlopen(request, timeout=2) as response:
+            return parse_release(json.load(response))
+    except HTTPError as exc:
+        raise Problem(f"upstream update service returned HTTP {exc.code}") from None
+    except (URLError, TimeoutError, ValueError):
+        raise Problem("upstream update service unavailable or invalid") from None
+
+
+def digest(path):
+    hash_ = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            hash_.update(chunk)
+    return hash_.hexdigest()
+
+
+def file_matches(path, sha):
+    return not path.is_symlink() and path.is_file() and digest(path) == sha
+
+
+def payload(directory):
+    binary, sums = directory / BIN, directory / SUMS
+    archive_path = directory / "opencode.zip"
+    if archive_path.is_symlink():
+        raise Problem("artifact archive is a symlink")
+    if archive_path.is_file():
+        with zipfile.ZipFile(archive_path) as archive:
+            # Never extract archive-provided paths, permissions, or symlinks.
+            if sorted(archive.namelist()) != sorted([BIN, SUMS]):
+                raise Problem("unexpected files in artifact zip")
+            if archive.getinfo(SUMS).file_size > 256 or archive.getinfo(BIN).file_size > 1024**3:
+                raise Problem("artifact files exceed size limits")
+            for path in (binary, sums):
+                with archive.open(path.name) as source, path.open("xb") as destination:
+                    shutil.copyfileobj(source, destination)
+    if any(path.is_symlink() or not path.is_file() for path in (binary, sums)):
+        raise Problem("artifact is missing its binary or checksum")
+    if sums.stat().st_size > 256 or binary.stat().st_size > 1024**3:
+        raise Problem("artifact files exceed size limits")
+    match = re.fullmatch(rf"({SHA256}) [ *]opencode\n?", sums.read_text(encoding="ascii"))
+    if not match or digest(binary) != match[1]:
+        raise Problem("artifact checksum mismatch")
+    return binary, match[1]
+
+
+def check_binary_version(binary, version):
+    try:
+        proc = subprocess.run([str(binary), "--version"], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=10, check=False)
+    except subprocess.TimeoutExpired:
+        raise Problem("artifact version check timed out") from None
+    if proc.returncode or proc.stdout.removesuffix("\n") != f"opencode v{version}":
+        raise Problem(f"artifact does not report opencode v{version}")
+
+
+def atomic_copy(source, target, sha, temporary=None):
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if temporary is None:
+        temporary = target.with_name(f".{target.name}.new.{uuid4().hex}")
+    with temporary.open("xb") as output:
+        try:
+            with source.open("rb") as stream:
+                shutil.copyfileobj(stream, output, 1024 * 1024)
+            output.flush()
+            os.fchmod(output.fileno(), 0o755)
+            os.fsync(output.fileno())
+            if digest(temporary) != sha:
+                raise Problem("copied binary checksum mismatch")
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+class Provider:
+    def __init__(self, root, home, dry_run=False):
+        self.root = root
+        self.installed = home / ".opencode" / "bin" / BIN
+        self.dry_run = dry_run
+
+    @contextmanager
+    def locked(self, wait=0):
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        end = time.monotonic() + wait
+        with (self.root / "lock").open("a") as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        yield False
+                        return
+                    time.sleep(0.05)
+            yield True
+
+    def load(self, filename):
+        try:
+            with (self.root / filename).open(encoding="utf-8") as file:
+                data = json.load(file)
+            if not isinstance(data, dict):
+                raise Problem(f"invalid {filename}")
+            return data
+        except FileNotFoundError:
+            return {}
+
+    def save(self, filename, data):
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.root,
+                                         prefix=f".{filename}.", delete=False) as file:
+            path = Path(file.name)
+            try:
+                json.dump(data, file)
+                file.write("\n")
+                file.flush()
+                os.fsync(file.fileno())
+                os.replace(path, self.root / filename)
+            finally:
+                path.unlink(missing_ok=True)
+
+    def log(self, event):
+        try:
+            with (self.root / "log").open("a", encoding="utf-8") as file:
+                file.write(f"{datetime.now(timezone.utc).isoformat()} {short(event)}\n")
+        except OSError:
+            pass
+
+    def latest(self, current, force):
+        cache = self.load("cache.json")
+        now = time.time()
+        if force or not cache or now - cache["at"] >= CACHE_TTL:
+            try:
+                cache = {"at": now, "latest": upstream_latest(current)}
+            except Problem as exc:
+                cache = {"at": now, "error": short(exc)}
+            self.save("cache.json", cache)
+        if "error" in cache:
+            raise Problem(cache["error"])
+        return cache["latest"]
+
+    def branch_head(self):
+        return api(f"repos/{REPO}/branches/{BRANCH}")["commit"]["sha"]
+
+    def matching_run(self, latest, head):
+        endpoint = (f"repos/{REPO}/actions/workflows/{WORKFLOW}/runs"
+                    f"?event=workflow_dispatch&branch={BRANCH}&per_page=20")
+        return newest_run(api(endpoint)["workflow_runs"], latest, head)
+
+    def has_artifact(self, run, target):
+        artifacts = api(f'repos/{REPO}/actions/runs/{run["id"]}/artifacts?per_page=100')["artifacts"]
+        return artifact_available(artifacts, artifact_name(target), datetime.now(timezone.utc))
+
+    def confirm_tag(self, latest):
+        try:
+            api(f"repos/anomalyco/opencode/git/ref/tags/v{latest}")
+        except NotFound:
+            raise Problem(f"upstream tag v{latest} not found; not dispatching") from None
+
+    def dispatch(self, latest, head, run=None):
+        target = latest + "+local"
+        url = run.get("html_url") if run else None
+        pending = self.load("pending.json")
+        pair = f"{latest}/{head}"
+        entry = pending.get(pair, {})
+        now = time.time()
+        key = run_key(run) if run else None
+        decision = dispatch_decision(entry, now, key)
+        if decision == "wait":
+            return result("building", latest, target, "waiting for GitHub to show the dispatched run", url)
+        if decision == "fail":
+            message = "build artifact unavailable after retry" if run else "no workflow run appeared after retry"
+            return result("failed", latest, target, message, url)
+        self.confirm_tag(latest)
+        if self.dry_run:
+            return result("building", latest, target, "would dispatch", url)
+        if decision == "artifact":
+            entry["artifact_run"] = key
+        else:
+            entry["attempts"] = entry.get("attempts", 0) + 1
+        entry["at"] = now
+        pending[pair] = entry
+        self.save("pending.json", pending)
+        self.log(f"dispatch {pair}: {decision}")
+        gh("workflow", "run", WORKFLOW, "-R", REPO, "--ref", BRANCH, "-f", f"version={latest}")
+        return result("building", latest, target, "dispatched", url)
+
+    def staged_path(self, target):
+        return self.root / "staged" / local_version(target) / BIN
+
+    def decide(self, state, current, latest):
+        if latest == current:
+            return result("idle", latest)
+        target = latest + "+local"
+        try:
+            head = self.branch_head()
+            run = self.matching_run(latest, head)
+        except NotFound:
+            if not self.dry_run:
+                raise Problem("local-build branch or workflow not found") from None
+            self.confirm_tag(latest)
+            return result("building", latest, target, "would dispatch (local-build is not available yet)")
+        staged = state.get("staged", {})
+        url = run.get("html_url") if run else None
+        if (staged.get("version") == target and staged.get("head") == head
+                and (not run or staged.get("run") == run_key(run))
+                and file_matches(self.staged_path(target), staged["sha"])):
+            return result("ready", latest, target, url=url)
+        outcome = run_state(run)
+        if outcome == "absent":
+            return self.dispatch(latest, head)
+        if outcome == "building":
+            return result("building", latest, target, url=url)
+        if outcome == "failed":
+            return result("failed", latest, target, f"patched build for v{latest} failed; see run", url)
+        if not self.has_artifact(run, target):
+            return self.dispatch(latest, head, run)
+        failure = state.get("fetch_failure", {})
+        if failure.get("run") == run_key(run) and failure.get("head") == head:
+            return result("failed", latest, target, failure["reason"], url)
+        if self.dry_run:
+            return result("building", latest, target, "would kickstart download", url)
+        try:
+            kick = subprocess.run(
+                ["/bin/launchctl", "kickstart", f"gui/{os.getuid()}/{LABEL}"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=1, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise Problem("launchctl kickstart timed out") from None
+        if kick.returncode:
+            raise Problem("could not start the rebuild LaunchAgent")
+        return result("building", latest, target, "downloading", url)
+
+    def status(self, current, force=False):
+        latest = None
+        try:
+            with self.locked() as locked:
+                state = self.load("state.json")
+                if not locked:
+                    return cached_status(state)
+                current = core_version(current or state.get("current") or "0.0.0")
+                try:
+                    latest = self.latest(current, force)
+                    status = self.decide(state, current, latest)
+                except StatusDeadline:
+                    status = result("error", latest, message="provider status timed out")
+                except Exception as exc:
+                    status = result("error", latest, message=short(exc))
+                if status != state.get("status"):
+                    self.log(f'status {status["state"]} {status["version"] or "-"}: {status["message"] or "-"}')
+                state.update(current=current, status=status)
+                self.save("state.json", state)
+                return status
+        except StatusDeadline:
+            return result("error", latest, message="provider status timed out")
+        except Exception as exc:
+            return result("error", latest, message=short(exc))
+
+    def fetch(self):
+        # launchctl may start us before status has saved its snapshot and unlocked.
+        with self.locked(wait=4) as locked:
+            if not locked:
+                raise Problem("provider busy; retry fetch")
+            state = self.load("state.json")
+            snapshot = state.get("status", {})
+            latest, target = None, None
+            url, head, run = snapshot.get("url"), None, None
+            try:
+                latest = snapshot.get("latest") or self.latest(core_version(state.get("current", "0.0.0")), force=False)
+                target = local_version(latest + "+local")
+                head = self.branch_head()
+                run = self.matching_run(latest, head)
+                if run_state(run) != "success":
+                    raise Problem("matching successful run no longer available")
+                url = run["html_url"]
+                with tempfile.TemporaryDirectory(prefix=".fetch-", dir=self.root) as tmp:
+                    gh("run", "download", str(run["id"]), "-R", REPO, "-n", artifact_name(target),
+                       "-D", tmp, timeout=180)
+                    binary, sha = payload(Path(tmp))
+                    gh("attestation", "verify", str(binary), "--repo", REPO,
+                       "--signer-workflow", f"{REPO}/.github/workflows/{WORKFLOW}",
+                       "--source-ref", REF, "--source-digest", head, "--deny-self-hosted-runners", timeout=45)
+                    binary.chmod(0o755)
+                    check_binary_version(binary, target)
+                    atomic_copy(binary, self.staged_path(target), sha)
+                state["staged"] = dict(version=target, sha=sha, head=head, run=run_key(run))
+                state.pop("fetch_failure", None)
+                state["status"] = result("ready", latest, target, url=url)
+                self.save("state.json", state)
+                self.log(f"staged {target}: {sha}")
+            except Exception as exc:
+                reason = short(exc)
+                if run_state(run) == "success":
+                    state["fetch_failure"] = dict(run=run_key(run), head=head, reason=reason)
+                state["status"] = result("failed", latest, target, reason, url)
+                self.save("state.json", state)
+                self.log(f"fetch failed {target}: {reason}")
+                raise
+
+    def swap(self, source, sha):
+        atomic_copy(source, self.installed, sha, self.installed.with_name(f".opencode.new.{os.getpid()}"))
+
+    def install(self, target):
+        path = self.staged_path(target)
+        with self.locked() as locked:
+            if not locked:
+                raise Problem("provider busy; retry install")
+            state = self.load("state.json")
+            staged = state.get("staged", {})
+            if staged.get("version") != target or not file_matches(path, staged["sha"]):
+                raise Problem(f"{target} is not staged and verified")
+            sha = staged["sha"]
+            receipt = dict(version=target, sha=sha)
+            old_sha = digest(self.installed) if self.installed.is_file() else None
+            if old_sha != sha:
+                old = state.get("installed", {})
+                if old_sha and old.get("sha") == old_sha:
+                    backups = state.get("backups", [])
+                    directory = self.root / "backups"
+                    name = uuid4().hex
+                    atomic_copy(self.installed, directory / name, old_sha)
+                    state["backups"] = [dict(old, file=name), *backups[:1]]
+                    self.save("state.json", state)
+                    for backup in backups[1:]:
+                        (directory / backup["file"]).unlink(missing_ok=True)
+                self.swap(path, sha)
+            state.update(installed=receipt, current=core_version(target),
+                         status=result("idle", core_version(target)))
+            self.save("state.json", state)
+            self.log(f"{'already installed' if old_sha == sha else 'installed'} {target}: {sha}")
+
+    def rollback(self):
+        with self.locked() as locked:
+            if not locked:
+                raise Problem("provider busy; retry rollback")
+            state = self.load("state.json")
+            backups = state.get("backups", [])
+            if not backups:
+                raise Problem("no provider-installed backup")
+            backup = backups[0]
+            path = self.root / "backups" / backup["file"]
+            if not file_matches(path, backup["sha"]):
+                raise Problem("provider backup checksum mismatch")
+            self.swap(path, backup["sha"])
+            state.update(installed=dict(version=backup["version"], sha=backup["sha"]),
+                         current=core_version(backup["version"]), backups=backups[1:])
+            state.pop("status", None)
+            self.save("state.json", state)
+            path.unlink(missing_ok=True)
+            self.log(f'rolled back to {backup["version"]}: {backup["sha"]}')
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Problem(message)
+
+
+def parse_args(argv):
+    parser = Parser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    status = commands.add_parser("status")
+    format_ = status.add_mutually_exclusive_group()
+    format_.add_argument("--json", action="store_true")
+    format_.add_argument("--human", action="store_true")
+    status.add_argument("--current")
+    commands.add_parser("install").add_argument("version")
+    commands.add_parser("fetch")
+    commands.add_parser("rollback")
+    commands.add_parser("kick")
+    return parser.parse_args(argv)
+
+
+def deadline(_signum, _frame):
+    raise StatusDeadline()
+
+
+def main(argv):
+    command = argv[0] if argv else None
+    try:
+        args = parse_args(argv)
+        home = Path.home()
+        root = Path(os.environ.get("OPENCODE_REBUILD_STATE", home / ".local/state/opencode/rebuild"))
+        provider = Provider(root, home, os.environ.get("OPENCODE_REBUILD_DRY_RUN") == "1")
+        if command in ("status", "kick"):
+            signal.signal(signal.SIGALRM, deadline)
+            signal.setitimer(signal.ITIMER_REAL, 8.5)
+            try:
+                status = provider.status(getattr(args, "current", None), force=command == "kick")
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            if getattr(args, "human", False) or command == "kick":
+                details = [status[key] for key in ("version", "message", "url") if status[key]]
+                if status["latest"] and not status["version"]:
+                    details.insert(0, f'upstream v{status["latest"]}')
+                print(": ".join([status["state"], *details]))
+            else:
+                print(json.dumps(status))
+        elif command == "install":
+            provider.install(args.version)
+        elif command == "fetch":
+            provider.fetch()
+        else:
+            provider.rollback()
+        return 0
+    except (Exception, KeyboardInterrupt) as exc:
+        message = "provider status timed out" if isinstance(exc, StatusDeadline) else short(exc)
+        if command == "status":
+            print(json.dumps(result("error", message=message)))
+            return 0
+        print(message, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

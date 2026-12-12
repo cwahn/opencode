@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.chanwooahn.opencode-rebuild</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>-I</string>
+        <string>/Users/chanwooahn/.local/bin/opencode-rebuild</string>
+        <string>fetch</string>
+    </array>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>Nice</key>
+    <integer>10</integer>
+    <key>LowPriorityIO</key>
+    <true/>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/bin:/bin</string>
+        <key>HOME</key>
+        <string>/Users/chanwooahn</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/Users/chanwooahn/.local/state/opencode/rebuild/launchd.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/chanwooahn/.local/state/opencode/rebuild/launchd.err.log</string>
+</dict>
+</plist>
