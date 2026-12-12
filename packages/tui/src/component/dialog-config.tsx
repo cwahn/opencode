@@ -79,6 +79,16 @@ export const settings: Setting[] = [
     keywords: ["scroll bar"],
   },
   {
+    title: "Max width",
+    category: "Session",
+    path: ["session", "max_width"],
+    description: "Cap and center the conversation column",
+    default: undefined,
+    values: [undefined, 80, 100, 120, 160],
+    format: (value) => (value === undefined ? "off" : `${value} cells`),
+    keywords: ["width", "center", "column", "reading"],
+  },
+  {
     title: "Scroll on send",
     category: "Session",
     path: ["session", "submit_scroll"],
@@ -454,8 +464,13 @@ export function DialogConfig(props: { current?: string }) {
     const setting = settings[index]
     const current = value(setting)
     const choices = values(setting)
+    const choice = choices?.indexOf(current) ?? -1
     const next = choices
-      ? choices[(choices.indexOf(current) + direction + choices.length) % choices.length]
+      ? choice === -1 && typeof current === "number" && choices.includes(undefined)
+        ? direction > 0
+          ? choices.find((value) => typeof value === "number" && value > current)
+          : choices.findLast((value) => typeof value === "number" && value < current)
+        : choices[(choice + direction + choices.length) % choices.length]
       : Math.min(setting.max!, Math.max(setting.min!, Number(current) + direction * setting.step!))
     if (next === current) return
     setSaving(true)
@@ -465,7 +480,9 @@ export function DialogConfig(props: { current?: string }) {
           if (!result[key] || typeof result[key] !== "object") result[key] = {}
           return result[key] as Record<string, unknown>
         }, draft)
-        parent[setting.path.at(-1)!] = next
+        const key = setting.path.at(-1)!
+        if (next === undefined) delete parent[key]
+        else parent[key] = next
       })
       .catch(toast.error)
       .finally(() => setSaving(false))

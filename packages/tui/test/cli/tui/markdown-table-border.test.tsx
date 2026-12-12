@@ -28,6 +28,7 @@ test("markdown table grid lines use the theme border color", async () => {
             <context.Provider
               value={{
                 width: 60,
+                breakpointWidth: () => 60,
                 terminal: { width: 60, height: 20 },
                 sessionID: "fixture",
                 anchors: createTimelineAnchors(),
