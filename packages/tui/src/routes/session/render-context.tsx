@@ -12,8 +12,10 @@ import type { GroupKind } from "./grouping/session"
 export type PendingAction = "steer" | "queue" | "cancel"
 
 export const context = createContext<{
-  /** Content width: terminal width minus vertical tabs, sidebar, and padding. */
+  /** Available conversation width after panels, padding, and the optional cap. */
   width: number
+  /** Terminal-equivalent width for breakpoints written against terminal width. */
+  breakpointWidth?: () => number
   /** Shared reactive terminal size for transcript rows. */
   terminal: { width: number; height: number }
   sessionID: string

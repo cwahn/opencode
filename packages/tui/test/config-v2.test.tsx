@@ -6,8 +6,59 @@ import { resolve, ConfigProvider, Info, useConfig, type Interface } from "../src
 import { settings } from "../src/component/dialog-config"
 import { TuiKeybind } from "../src/config/keybind"
 import { CommandMap, Definitions } from "../src/config/v1/keybind"
+import { createAppFixture } from "./fixture/app"
 
 const decodeInfo = Schema.decodeUnknownSync(Info)
+
+test("validates an optional session width of at least 80 whole cells", () => {
+  const options = { terminalSuspend: true }
+  expect(resolve(decodeInfo({ session: { max_width: 100 } }), options).session.max_width).toBe(100)
+  expect(resolve(decodeInfo({}), options).session.max_width).toBeUndefined()
+  for (const max_width of [79, 0, 100.5]) {
+    expect(() => decodeInfo({ session: { max_width } })).toThrow()
+  }
+})
+
+test("lists the width cap after the scrollbar in Session settings", () => {
+  const scrollbar = settings.findIndex((setting) => setting.path.join(".") === "session.scrollbar")
+  const setting = settings[scrollbar + 1]
+  expect(setting).toMatchObject({
+    title: "Max width",
+    category: "Session",
+    path: ["session", "max_width"],
+    description: "Cap and center the conversation column",
+    values: [undefined, 80, 100, 120, 160],
+  })
+  expect(setting.format?.(undefined)).toBe("off")
+  expect(setting.format?.(110)).toBe("110 cells")
+})
+
+test.each([
+  [110, "right", 120],
+  [110, "left", 100],
+  [200, "left", 160],
+  [200, "right", undefined],
+  [160, "right", undefined],
+] as const)("cycles a width of %i to the %s", async (max_width, direction, expected) => {
+  await using setup = await createAppFixture({
+    config: {
+      animations: false,
+      session: { max_width, scrollbar: true },
+      keybinds: { "opencode.settings": "f7" },
+    },
+  })
+  await setup.waitForFrame((frame) => frame.includes("commands"))
+  setup.mockInput.pressKey("F7")
+  await setup.waitForFrame((frame) => frame.includes("Settings"))
+  await setup.mockInput.typeText("Max width")
+  await setup.waitForFrame((frame) => frame.includes("Max width") && frame.includes(`${max_width} cells`))
+  setup.mockInput.pressArrow(direction)
+  await setup.waitFor(() => setup.config().session?.max_width === expected)
+  expect(setup.config().session).toEqual({
+    scrollbar: true,
+    ...(expected === undefined ? {} : { max_width: expected }),
+  })
+})
 
 test("validates the explicit diff source defaults", () => {
   for (const source of ["branch", "committed", "working", "turn"] as const) {

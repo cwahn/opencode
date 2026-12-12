@@ -1,5 +1,5 @@
 import { createStore } from "solid-js/store"
-import { createMemo, For, Match, Show, Switch } from "solid-js"
+import { createMemo, For, Match, Show, Switch, useContext } from "solid-js"
 import { Portal, useRenderer, type JSX } from "@opentui/solid"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
 import type { TextareaRenderable } from "@opentui/core"
@@ -17,15 +17,17 @@ import { usePathFormatter } from "../../context/path-format"
 import { SimulationSemantics } from "../../simulation/semantics"
 import { PatchDiff } from "../../component/patch-diff"
 import { useToast } from "../../ui/toast"
+import { context } from "./render-context"
 
 type PermissionStage = "permission" | "reject"
 
-function EditBody(props: { file?: string; diff?: string; patch?: string }) {
+function EditBody(props: { file?: string; diff?: string; patch?: string; expanded: boolean }) {
   const theme = useTheme()
   const themes = useThemes()
   const syntax = themes.currentSyntax
   const config = useConfig().data
   const dimensions = useTerminalDimensions()
+  const session = useContext(context)
 
   const filepath = createMemo(() => props.file ?? "")
   const diff = createMemo(() => props.diff ?? "")
@@ -34,7 +36,8 @@ function EditBody(props: { file?: string; diff?: string; patch?: string }) {
     const diffView = config.diffs?.view
     if (diffView === "unified") return "unified"
     if (diffView === "split") return "split"
-    return dimensions().width > 120 ? "split" : "unified"
+    const width = props.expanded ? dimensions().width : (session?.breakpointWidth?.() ?? dimensions().width)
+    return width > 120 ? "split" : "unified"
   })
 
   const ft = createMemo(() => filetype(filepath()))
@@ -166,9 +169,9 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
             },
             pathFormatter.format,
           )
-          const presentationBody = () =>
+          const presentationBody = (expanded: boolean) =>
             props.request.action === "edit" ? (
-              <EditBody file={current.file} diff={current.diff} patch={current.patch} />
+              <EditBody file={current.file} diff={current.diff} patch={current.patch} expanded={expanded} />
             ) : props.request.action === "external_directory" ? (
               <Show when={current.lines.length > 0}>
                 <box paddingLeft={1} gap={1}>
@@ -221,8 +224,8 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
               semanticLabel={permissionSemanticLabel(props.request.action, current.title)}
               instance={props.request.id}
               header={header()}
-              body={(option) => (
-                <Show when={option === "always"} fallback={presentationBody()}>
+              body={(option, expanded) => (
+                <Show when={option === "always"} fallback={presentationBody(expanded)}>
                   <box paddingLeft={1} gap={1}>
                     <For each={permissionAlwaysLines(props.request)}>
                       {(line, index) => <text fg={index() === 0 ? theme.text.muted : theme.text.base}>{line}</text>}
@@ -413,7 +416,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
   group?: string
   choicesLabel?: string
   header?: JSX.Element
-  body: JSX.Element | ((option: keyof T) => JSX.Element)
+  body: JSX.Element | ((option: keyof T, expanded: boolean) => JSX.Element)
   options: T
   escapeKey?: keyof T
   fullscreen?: boolean
@@ -537,7 +540,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
             {props.header}
           </box>
         </Show>
-        {typeof props.body === "function" ? props.body(store.selected) : props.body}
+        {typeof props.body === "function" ? props.body(store.selected, store.expanded) : props.body}
       </box>
       <box
         flexDirection={narrow() ? "column" : "row"}

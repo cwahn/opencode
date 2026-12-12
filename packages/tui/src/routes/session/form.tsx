@@ -1,5 +1,5 @@
 import { createStore, unwrap } from "solid-js/store"
-import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, useContext } from "solid-js"
 import { usePaste, useRenderer } from "@opentui/solid"
 import { useTerminalDimensions } from "../../util/terminal-dimensions"
 import {
@@ -36,6 +36,7 @@ import {
   isFormAnswerField,
 } from "../../util/form"
 import type { FormAnswerField } from "../../util/form"
+import { context } from "./render-context"
 
 export const FORM_MODE = "form"
 
@@ -63,6 +64,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
   const theme = useTheme()
   const renderer = useRenderer()
   const dimensions = useTerminalDimensions()
+  const session = useContext(context)
   const dialog = useDialog()
   const keymap = Keymap.use()
   const enabled = useInteractivity()
@@ -121,7 +123,7 @@ export function FormPrompt(props: { form: FormWithLocation }) {
   const tabs = createMemo(() => (single() ? 1 : fields().length + 1))
   const tabbed = createMemo(() => {
     const width = fields().reduce((sum, item) => sum + truncate(formLabel(item), 24).length + 3, "Submit".length + 3)
-    return width <= dimensions().width - 8
+    return width <= (session?.breakpointWidth?.() ?? dimensions().width) - 8
   })
   const completed = (item: FormField) => {
     const value = store.answers[item.key]

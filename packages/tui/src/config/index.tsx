@@ -159,6 +159,9 @@ export const Info = Schema.Struct({
         description: "Session sidebar visibility; 'auto' shows it when space permits",
       }),
       scrollbar: Schema.optional(Schema.Boolean).annotate({ description: "Show the session transcript scrollbar" }),
+      max_width: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(80))).annotate({
+        description: "Maximum width of the session conversation in terminal cells; omit to use the available width",
+      }),
       submit_scroll: Schema.optional(Schema.Literals(["bottom", "keep"])).annotate({
         description: "Jump to the latest message when sending a prompt, or keep the current transcript position",
       }),
