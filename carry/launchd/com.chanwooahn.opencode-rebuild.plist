@@ -8,7 +8,7 @@
     <array>
         <string>/usr/bin/python3</string>
         <string>-I</string>
-        <string>/Users/chanwooahn/.local/bin/opencode-rebuild</string>
+        <string>/Users/cwahn/.local/bin/opencode-rebuild</string>
         <string>fetch</string>
     </array>
     <key>ProcessType</key>
@@ -22,11 +22,11 @@
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/bin:/bin</string>
         <key>HOME</key>
-        <string>/Users/chanwooahn</string>
+        <string>/Users/cwahn</string>
     </dict>
     <key>StandardOutPath</key>
-    <string>/Users/chanwooahn/.local/state/opencode/rebuild/launchd.out.log</string>
+    <string>/Users/cwahn/.local/state/opencode/rebuild/launchd.out.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/chanwooahn/.local/state/opencode/rebuild/launchd.err.log</string>
+    <string>/Users/cwahn/.local/state/opencode/rebuild/launchd.err.log</string>
 </dict>
 </plist>

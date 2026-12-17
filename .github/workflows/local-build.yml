@@ -14,20 +14,21 @@ permissions: {}
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     permissions:
       contents: read
     outputs:
       artifact: ${{ steps.version.outputs.artifact }}
     steps:
-      - name: Validate version and dispatch ref
+      # Test branches may dispatch; the provider filters runs by local-build and pins the attestation source ref.
+      - name: Validate version
         id: version
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
         run: |
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version" >&2; exit 1; }
-          [[ "$GITHUB_REF" == refs/heads/local-build ]] || { echo "Dispatch on local-build" >&2; exit 1; }
           printf 'ref=refs/tags/v%s\nartifact=opencode-%s+local-darwin-arm64\n' "$VERSION" "$VERSION" >> "$GITHUB_OUTPUT"
           printf 'VERSION=%s\n' "$VERSION" >> "$GITHUB_ENV"
 
@@ -47,12 +48,18 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Apply carry
+      - name: Fetch carry base
         shell: bash
         run: |
           base=$(cat carry-src/carry/BASE)
           [[ "$base" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid carry BASE" >&2; exit 1; }
           git fetch --depth=1 origin "refs/tags/v${base}:refs/tags/v${base}"
+
+      # The provider classifies failures by the exact Apply carry, Typecheck and test,
+      # Build darwin-arm64 and Verify binary step names.
+      - name: Apply carry
+        shell: bash
+        run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           if ! git am -3 carry-src/carry/series/*.patch; then
@@ -70,6 +77,9 @@ jobs:
           fi
 
       - uses: ./.github/actions/setup-bun
+        with:
+          # Fetch lockfile-pinned foreign optional natives as well as the Linux test dependencies.
+          install-flags: '--os=* --cpu=* --libc=*'
 
       - name: Verify Bun version
         shell: bash
@@ -104,18 +114,65 @@ jobs:
       - name: Build darwin-arm64
         working-directory: packages/cli
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }} # Read-only, for Bun compile release downloads.
         run: |
+          # v2.6.0+ embeds Rune Web; use the upstream builder with the faster release profile.
+          if [[ -f ../desktop/scripts/web.ps1 ]]; then
+            (
+              cd ../desktop
+              rustup toolchain install
+              rustup target add wasm32-unknown-unknown
+              bindgen=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p')
+              cargo install wasm-bindgen-cli --version "$bindgen" --locked
+              pwsh scripts/web.ps1 -NoServe -FastRelease
+            )
+          fi
           OPENCODE_CHANNEL=latest OPENCODE_VERSION="$VERSION+local" OPENCODE_TARGET=darwin-arm64 \
-            bun run script/build.ts --skip-install
+            bun run script/build.ts
 
-      - name: Verify and package binary
+      - name: Verify binary
+        working-directory: packages/cli
         shell: bash
         run: |
+          # Resolve the target inputs from the same consumers as build.ts; never load the Mac natives on Linux.
+          bun - <<'TS'
+          import { stat } from "node:fs/promises"
+          import { createRequire } from "node:module"
+          import { dirname, resolve } from "node:path"
+          import { resolveOpencodePty } from "./script/opencode-pty"
+          import { PLATFORM, VERSION } from "../core/src/ripgrep/release"
+          import { NativeArch } from "../../script/native-arch"
+
+          const cli = createRequire(resolve("package.json"))
+          const core = createRequire(resolve("../core/package.json"))
+          const opentui = createRequire(cli.resolve("@opentui/core"))
+          const rg = PLATFORM["arm64-darwin"]
+          const inputs = {
+            pty: (await resolveOpencodePty({ platform: "darwin", arch: "arm64" }))?.source,
+            opentui: resolve(dirname(opentui.resolve("@opentui/core-darwin-arm64")), "libopentui.dylib"),
+            watcher: core.resolve("@parcel/watcher-darwin-arm64"),
+            iroh: core.resolve("@number0/iroh-darwin-arm64"),
+            ripgrep: rg && resolve(".cache", "ripgrep", `${VERSION}-${rg.platform}`, `ripgrep-${VERSION}-${rg.platform}`, "rg"),
+          }
+          for (const [name, path] of Object.entries(inputs)) {
+            if (!path || !(await stat(path)).isFile()) throw new Error(`Missing darwin-arm64 native: ${name}`)
+            await NativeArch.verify(path, "arm64")
+            console.log(`${name}: ${path}`)
+          }
+          TS
+
           mkdir -p "$RUNNER_TEMP/local-build"
-          cp packages/cli/dist/cli-darwin-arm64/bin/opencode "$RUNNER_TEMP/local-build/opencode"
+          cp dist/cli-darwin-arm64/bin/opencode "$RUNNER_TEMP/local-build/opencode"
           cd "$RUNNER_TEMP/local-build"
-          actual=$(./opencode --version)
-          [[ "$actual" == "opencode v$VERSION+local" ]] || { echo "Unexpected version: $actual" >&2; exit 1; }
+          kind=$(file -b opencode)
+          echo "$kind"
+          [[ "$kind" =~ ^Mach-O\ 64-bit\ (arm64\ executable|executable\ arm64)([[:space:],]|$) ]] \
+            || { echo "Unexpected binary format" >&2; exit 1; }
+          grep -aFq -- "$VERSION+local" opencode || { echo "Missing version $VERSION+local" >&2; exit 1; }
+          if command -v codesign >/dev/null; then
+            codesign --verify --strict --verbose opencode || echo "Not validly signed; the Mac provider will re-sign"
+          fi
           shasum -a 256 opencode > opencode.sha256
           zip -q opencode.zip opencode opencode.sha256
 
@@ -130,6 +187,7 @@ jobs:
   attest:
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       id-token: write
       attestations: write

@@ -30,7 +30,12 @@ BRANCH = "local-build"
 REF = "refs/heads/" + BRANCH
 LABEL = "com.chanwooahn.opencode-rebuild"
 CACHE_TTL = 10 * 60
+ERROR_CACHE_TTL = 60
 PENDING_TTL = 15 * 60
+RERUN_DELAYS = (15 * 60, 60 * 60, 3 * 60 * 60)
+# Keep in sync with .github/workflows/local-build.yml.
+PATCH_STEP = "Apply carry"
+BUILD_STEPS = ("Typecheck and test", "Build darwin-arm64", "Verify binary")
 CORE = r"[0-9]+\.[0-9]+\.[0-9]+"
 SHA256 = r"[0-9a-f]{64}"
 BIN = "opencode"
@@ -105,11 +110,58 @@ def run_state(run):
         return "absent"
     if run["status"] != "completed":
         return "building"
-    return "success" if run["conclusion"] == "success" else "failed"
+    return "success" if run["conclusion"] == "success" else "classify"
 
 
 def run_key(run):
     return f'{run["id"]}/{run.get("run_attempt", 1)}'
+
+
+def classify_failure(jobs, confirm_timeout=None):
+    """Only a failed or demonstrably timed-out owned step is final."""
+    build = next((job for job in jobs if job["name"] == "build"), {})
+    if build.get("runner_name"):
+        steps = build.get("steps", [])
+        for step in steps:
+            if step["conclusion"] != "failure":
+                continue
+            if step["name"] == PATCH_STEP:
+                return "patch", PATCH_STEP
+            if step["name"] in BUILD_STEPS:
+                return "build", step["name"]
+        interrupted = next((
+            step["name"] for step in steps
+            if step["name"] in (PATCH_STEP, *BUILD_STEPS)
+            and step["conclusion"] == "cancelled"
+            and step.get("started_at") and step.get("completed_at")
+        ), None)
+        if interrupted:
+            if build["conclusion"] == "timed_out":
+                return "timeout", interrupted
+            if build["conclusion"] == "cancelled" and confirm_timeout and confirm_timeout(build):
+                return "timeout", interrupted
+    # Jobs alone can report a real deadline as plain cancellation, without
+    # distinguishing it from runner loss or manual cancellation. Without
+    # positive timeout evidence, keep it transient and rely on the attempt cap.
+    return "transient", None
+
+
+def next_rerun_at(run, jobs):
+    attempt = run.get("run_attempt", 1)
+    if attempt > len(RERUN_DELAYS):
+        return None
+    # Use GitHub's completion time, not the first time this provider noticed.
+    completed = max((job["completed_at"] for job in jobs if job.get("completed_at")),
+                    default=run["updated_at"])
+    return datetime.fromisoformat(completed.replace("Z", "+00:00")).timestamp() + RERUN_DELAYS[attempt - 1]
+
+
+def rerun_decision(retry, now, dry_run):
+    if retry.get("accepted"):
+        return "submitted"
+    if dry_run:
+        return "dry-run"
+    return "wait" if now < retry["at"] else "rerun"
 
 
 def dispatch_decision(pending, now, missing_artifact_run=None):
@@ -123,6 +175,9 @@ def dispatch_decision(pending, now, missing_artifact_run=None):
         return "wait" if now - pending["at"] < PENDING_TTL else "fail"
     if not pending:
         return "initial"
+    if pending.get("rerun"):
+        # A known run may briefly be absent while GitHub queues its next attempt.
+        return "wait"
     if now - pending["at"] < PENDING_TTL:
         return "wait"
     return "fail" if pending.get("artifact_run") or pending.get("attempts", 0) >= 2 else "retry"
@@ -141,7 +196,7 @@ def artifact_available(artifacts, name, now):
     )
 
 
-def gh(*args, timeout=2):
+def gh(*args, timeout=5):
     env = dict(os.environ, GH_NO_UPDATE_NOTIFIER="1", GH_NO_EXTENSION_UPDATE_NOTIFIER="1",
                GH_PROMPT_DISABLED="1", GH_HOST="github.com")
     try:
@@ -159,8 +214,10 @@ def gh(*args, timeout=2):
             raise Problem("gh auth unavailable")
         if args[0] == "attestation":
             raise Problem("GitHub artifact attestation verification failed")
-        if args[0] == "run":
+        if args[:2] == ("run", "download"):
             raise Problem("GitHub artifact download failed")
+        if args[:2] == ("run", "rerun"):
+            raise Problem("GitHub did not confirm the rerun request")
         raise Problem("gh request failed; check network and GitHub access")
     return proc.stdout
 
@@ -174,7 +231,7 @@ def upstream_latest(current):
     url = "https://opencode.ai/update/api/latest/cli/npm?" + urlencode({"current": current})
     request = Request(url, headers={"User-Agent": f"opencode/latest/{current}/cli", "Accept": "application/json"})
     try:
-        with urlopen(request, timeout=2) as response:
+        with urlopen(request, timeout=5) as response:
             return parse_release(json.load(response))
     except HTTPError as exc:
         raise Problem(f"upstream update service returned HTTP {exc.code}") from None
@@ -219,14 +276,38 @@ def payload(directory):
     return binary, match[1]
 
 
+def binary_version(binary, timeout):
+    proc = subprocess.run([str(binary), "--version"], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=timeout, check=False)
+    match = re.fullmatch(rf"opencode v({CORE}(?:\+local)?)\n?", proc.stdout)
+    return match[1] if not proc.returncode and match else None
+
+
 def check_binary_version(binary, version):
     try:
-        proc = subprocess.run([str(binary), "--version"], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=10, check=False)
+        actual = binary_version(binary, timeout=10)
     except subprocess.TimeoutExpired:
         raise Problem("artifact version check timed out") from None
-    if proc.returncode or proc.stdout.removesuffix("\n") != f"opencode v{version}":
+    if actual != version:
         raise Problem(f"artifact does not report opencode v{version}")
+
+
+def is_local_version(version):
+    return isinstance(version, str) and re.fullmatch(CORE + r"\+local", version) is not None
+
+
+def ensure_signature(binary):
+    def codesign(*args):
+        return subprocess.run(["/usr/bin/codesign", *args, str(binary)], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=30, check=False).returncode == 0
+
+    try:
+        if codesign("--verify", "--strict"):
+            return
+        if not codesign("--force", "--sign", "-") or not codesign("--verify", "--strict"):
+            raise Problem("artifact code signing verification failed")
+    except subprocess.TimeoutExpired:
+        raise Problem("artifact code signing timed out") from None
 
 
 def atomic_copy(source, target, sha, temporary=None):
@@ -302,11 +383,14 @@ class Provider:
     def latest(self, current, force):
         cache = self.load("cache.json")
         now = time.time()
-        if force or not cache or now - cache["at"] >= CACHE_TTL:
+        ttl = ERROR_CACHE_TTL if "error" in cache else CACHE_TTL
+        if force or not cache or now - cache["at"] >= ttl:
             try:
-                cache = {"at": now, "latest": upstream_latest(current)}
+                latest = upstream_latest(current)
             except Problem as exc:
-                cache = {"at": now, "error": short(exc)}
+                cache = {"at": time.time(), "error": short(exc)}
+            else:
+                cache = {"at": time.time(), "latest": latest}
             self.save("cache.json", cache)
         if "error" in cache:
             raise Problem(cache["error"])
@@ -329,6 +413,70 @@ class Provider:
             api(f"repos/anomalyco/opencode/git/ref/tags/v{latest}")
         except NotFound:
             raise Problem(f"upstream tag v{latest} not found; not dispatching") from None
+
+    def confirm_job_timeout(self, job):
+        # GitHub sometimes records the deadline only in a job-level check annotation
+        # (e.g. tableau/tableau-mcp, job 148962802271).
+        try:
+            annotations = api(f"repos/{REPO}/check-runs/{job['id']}/annotations")
+        except Problem:
+            return False
+        return any(
+            item.get("annotation_level") == "failure"
+            and item.get("message", "").startswith("The job has exceeded the maximum execution time of ")
+            for item in annotations
+        )
+
+    def failed_run(self, latest, head, run):
+        target, url = latest + "+local", run["html_url"]
+        key = run_key(run)
+        run_id, attempt = key.split("/")
+        jobs = api(f"repos/{REPO}/actions/runs/{run_id}/attempts/{attempt}/jobs")["jobs"]
+        classification, step = classify_failure(jobs, self.confirm_job_timeout)
+        if classification == "patch":
+            return result("failed", latest, target, f"patches don't apply to v{latest}; they need updating", url)
+        if classification == "build":
+            return result("failed", latest, target, f"patched build for v{latest} failed at {step}", url)
+        if classification == "timeout":
+            return result("failed", latest, target, f"patched build for v{latest} timed out at {step}", url)
+
+        at = next_rerun_at(run, jobs)
+        if at is None:
+            return result("failed", latest, target, "GitHub couldn't run the build after 4 attempts; see run", url)
+        pending = self.load("pending.json")
+        pair = f"{latest}/{head}"
+        entry = pending.setdefault(pair, {})
+        retry = entry.get("rerun", {})
+        if retry.get("run") != key:
+            retry = {"run": key, "at": at}
+            if not self.dry_run:
+                entry["rerun"] = retry
+                self.save("pending.json", pending)
+
+        now = time.time()
+        decision = rerun_decision(retry, now, self.dry_run)
+        submitted = "GitHub couldn't start the build; rerun requested"
+        if decision == "submitted":
+            message = submitted
+        elif decision == "dry-run":
+            message = f"GitHub couldn't start the build; would rerun at {datetime.fromtimestamp(retry['at']):%H:%M}"
+        else:
+            if decision == "rerun":
+                # Persist before the write: a timeout can still mean GitHub accepted
+                # the request, and the read API may lag before showing a new attempt.
+                retry["at"] = now + PENDING_TTL
+                self.save("pending.json", pending)
+                self.log(f"rerun {pair} {key}")
+                try:
+                    gh("run", "rerun", str(run["id"]), "-R", REPO)
+                except Problem as exc:
+                    self.log(f"rerun request {key}: {exc}")
+                else:
+                    retry["accepted"] = True
+                    self.save("pending.json", pending)
+                    return result("building", latest, target, submitted, url)
+            message = f"GitHub couldn't start the build; retrying at {datetime.fromtimestamp(retry['at']):%H:%M}"
+        return result("building", latest, target, message, url)
 
     def dispatch(self, latest, head, run=None):
         target = latest + "+local"
@@ -384,8 +532,8 @@ class Provider:
             return self.dispatch(latest, head)
         if outcome == "building":
             return result("building", latest, target, url=url)
-        if outcome == "failed":
-            return result("failed", latest, target, f"patched build for v{latest} failed; see run", url)
+        if outcome == "classify":
+            return self.failed_run(latest, head, run)
         if not self.has_artifact(run, target):
             return self.dispatch(latest, head, run)
         failure = state.get("fetch_failure", {})
@@ -449,14 +597,21 @@ class Provider:
                 with tempfile.TemporaryDirectory(prefix=".fetch-", dir=self.root) as tmp:
                     gh("run", "download", str(run["id"]), "-R", REPO, "-n", artifact_name(target),
                        "-D", tmp, timeout=180)
-                    binary, sha = payload(Path(tmp))
+                    binary, attested_sha = payload(Path(tmp))
                     gh("attestation", "verify", str(binary), "--repo", REPO,
                        "--signer-workflow", f"{REPO}/.github/workflows/{WORKFLOW}",
                        "--source-ref", REF, "--source-digest", head, "--deny-self-hosted-runners", timeout=45)
                     binary.chmod(0o755)
-                    check_binary_version(binary, target)
-                    atomic_copy(binary, self.staged_path(target), sha)
-                state["staged"] = dict(version=target, sha=sha, head=head, run=run_key(run))
+                    ensure_signature(binary)
+                    sha = digest(binary)
+                    staged = self.staged_path(target)
+                    atomic_copy(binary, staged, sha)
+                    try:
+                        check_binary_version(staged, target)
+                    except Exception:
+                        staged.unlink(missing_ok=True)
+                        raise
+                state["staged"] = dict(version=target, sha=sha, attested_sha=attested_sha, head=head, run=run_key(run))
                 state.pop("fetch_failure", None)
                 state["status"] = result("ready", latest, target, url=url)
                 self.save("state.json", state)
@@ -487,12 +642,18 @@ class Provider:
             old_sha = digest(self.installed) if self.installed.is_file() else None
             if old_sha != sha:
                 old = state.get("installed", {})
-                if old_sha and old.get("sha") == old_sha:
+                old_version = old.get("version") if old.get("sha") == old_sha else None
+                if old_sha and not is_local_version(old_version):
+                    try:
+                        old_version = binary_version(self.installed, timeout=5)
+                    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+                        old_version = None
+                if old_sha and is_local_version(old_version):
                     backups = state.get("backups", [])
                     directory = self.root / "backups"
                     name = uuid4().hex
                     atomic_copy(self.installed, directory / name, old_sha)
-                    state["backups"] = [dict(old, file=name), *backups[:1]]
+                    state["backups"] = [dict(version=old_version, sha=old_sha, file=name), *backups[:1]]
                     self.save("state.json", state)
                     for backup in backups[1:]:
                         (directory / backup["file"]).unlink(missing_ok=True)
@@ -508,15 +669,16 @@ class Provider:
                 raise Problem("provider busy; retry rollback")
             state = self.load("state.json")
             backups = state.get("backups", [])
-            if not backups:
-                raise Problem("no provider-installed backup")
-            backup = backups[0]
+            index = next((i for i, item in enumerate(backups) if is_local_version(item.get("version"))), None)
+            if index is None:
+                raise Problem("no +local backup")
+            backup = backups[index]
             path = self.root / "backups" / backup["file"]
             if not file_matches(path, backup["sha"]):
                 raise Problem("provider backup checksum mismatch")
             self.swap(path, backup["sha"])
             state.update(installed=dict(version=backup["version"], sha=backup["sha"]),
-                         current=core_version(backup["version"]), backups=backups[1:])
+                         current=core_version(backup["version"]), backups=backups[:index] + backups[index + 1:])
             state.pop("status", None)
             self.save("state.json", state)
             path.unlink(missing_ok=True)
@@ -556,7 +718,7 @@ def main(argv):
         provider = Provider(root, home, os.environ.get("OPENCODE_REBUILD_DRY_RUN") == "1")
         if command in ("status", "kick"):
             signal.signal(signal.SIGALRM, deadline)
-            signal.setitimer(signal.ITIMER_REAL, 8.5)
+            signal.setitimer(signal.ITIMER_REAL, 15)
             try:
                 status = provider.status(getattr(args, "current", None), force=command == "kick")
             finally:
