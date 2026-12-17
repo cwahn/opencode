@@ -1,0 +1,45 @@
+From d6bc4ba6305de1d4d5fad72635862bd9c73f3904 Mon Sep 17 00:00:00 2001
+From: cwahn <80148667+cwahn@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:05:15 +0900
+Subject: [PATCH 4/5] fix(tui): preserve transparency at the prompt bottom edge
+
+---
+ packages/tui/src/component/prompt/index.tsx | 20 +++-----------------
+ 1 file changed, 3 insertions(+), 17 deletions(-)
+
+diff --git a/packages/tui/src/component/prompt/index.tsx b/packages/tui/src/component/prompt/index.tsx
+index c88800ce1d..c436fcfd89 100644
+--- a/packages/tui/src/component/prompt/index.tsx
++++ b/packages/tui/src/component/prompt/index.tsx
+@@ -2088,25 +2088,11 @@ export function Prompt(props: PromptProps) {
+           borderColor={borderHighlight()}
+           customBorderChars={{
+             ...EmptyBorder,
+-            vertical: promptBg().a !== 0 ? "╹" : " ",
++            vertical: promptBg().a !== 0 ? "┃" : " ",
+           }}
+         >
+-          <box
+-            height={1}
+-            border={["bottom"]}
+-            borderColor={promptBg()}
+-            customBorderChars={
+-              promptBg().a !== 0
+-                ? {
+-                    ...EmptyBorder,
+-                    horizontal: "▀",
+-                  }
+-                : {
+-                    ...EmptyBorder,
+-                    horizontal: " ",
+-                  }
+-            }
+-          />
++          {/* Fill cells, not half-block glyphs: translucent terminals draw glyphs opaque. */}
++          <box height={1} backgroundColor={promptBg()} />
+         </box>
+         <box width="100%" flexDirection="row" justifyContent="space-between" gap={2}>
+           <Slot path="prompt.footer" input={footerInput()}>
+-- 
+2.50.1 (Apple Git-155)
+

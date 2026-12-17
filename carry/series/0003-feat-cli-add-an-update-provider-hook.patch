@@ -1,7 +1,7 @@
-From 498cf8106b5dab83e3593eeb844367add1425d2c Mon Sep 17 00:00:00 2001
+From 4fb4ca34c49bcc8695492bcede776ea8716672d7 Mon Sep 17 00:00:00 2001
 From: cwahn <80148667+cwahn@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 16:13:21 +0900
-Subject: [PATCH 3/3] feat(cli): add an update provider hook
+Subject: [PATCH 3/5] feat(cli): add an update provider hook
 
 ---
  packages/cli/src/commands/handlers/upgrade.ts |   4 +-

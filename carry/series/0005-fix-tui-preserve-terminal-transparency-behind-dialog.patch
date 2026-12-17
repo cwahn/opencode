@@ -1,0 +1,77 @@
+From 018c3799a7c583f7cdd56cbb2988a96c37160037 Mon Sep 17 00:00:00 2001
+From: cwahn <80148667+cwahn@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:05:33 +0900
+Subject: [PATCH 5/5] fix(tui): preserve terminal transparency behind dialogs
+
+---
+ packages/tui/src/ui/dialog.tsx | 33 ++++++++++++++++++++++++++++++---
+ 1 file changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/packages/tui/src/ui/dialog.tsx b/packages/tui/src/ui/dialog.tsx
+index 32eb4ded4f..47c7256ac4 100644
+--- a/packages/tui/src/ui/dialog.tsx
++++ b/packages/tui/src/ui/dialog.tsx
+@@ -15,7 +15,16 @@ import {
+ } from "solid-js"
+ import { Keymap } from "../context/keymap"
+ import { ThemeContextProvider, useTheme } from "../context/theme"
+-import { BoxRenderable, InputRenderable, MouseButton, Renderable, RGBA, TextAttributes } from "@opentui/core"
++import {
++  BoxRenderable,
++  InputRenderable,
++  MouseButton,
++  Renderable,
++  RGBA,
++  TargetChannel,
++  TextAttributes,
++  type OptimizedBuffer,
++} from "@opentui/core"
+ import { createStore } from "solid-js/store"
+ import { useToast } from "./toast"
+ import { useClipboard } from "../context/clipboard"
+@@ -28,6 +37,23 @@ export const DIALOG_INSET = 3
+ // List rows reserve a 1-cell gutter for the ▌ bar / ● marker.
+ export const DIALOG_LIST_INSET = DIALOG_INSET + 1
+ 
++// Scales red, green and blue, and keeps alpha.
++const DIM = new Float32Array([0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1])
++
++/**
++ * Box props that set the page back behind an overlay. A fill on a transparent page hides what is behind the
++ * terminal and stops at the window's title bar, so there only the page's text is dimmed.
++ */
++function backdrop(theme: Pick<ReturnType<typeof useTheme>, "background">) {
++  // A live theme preview must clear the old property as well as setting the new one.
++  if (theme.background.base.a !== 0)
++    return { backgroundColor: RGBA.fromInts(0, 0, 0, 150), renderBefore: undefined }
++  return {
++    backgroundColor: undefined,
++    renderBefore: (buffer: OptimizedBuffer) => buffer.colorMatrixUniform(DIM, 1, TargetChannel.FG),
++  }
++}
++
+ export function dialogWidth(size: DialogSize) {
+   if (size === "xlarge") return 116
+   if (size === "large") return 88
+@@ -49,7 +75,8 @@ export function Dialog(
+ ) {
+   const dialog = useDialog()
+   const dimensions = useTerminalDimensions()
+-  const theme = useTheme().surface("dialog")
++  const page = useTheme()
++  const theme = page.surface("dialog")
+   const renderer = useRenderer()
+   const [contentHeight, setContentHeight] = createSignal(0)
+   let content: BoxRenderable | undefined
+@@ -99,7 +126,7 @@ export function Dialog(
+         paddingTop={topGap()}
+         left={0}
+         top={0}
+-        backgroundColor={RGBA.fromInts(0, 0, 0, 150)}
++        {...backdrop(page)}
+       >
+         <box
+           ref={(value: BoxRenderable) => {
+-- 
+2.50.1 (Apple Git-155)
+
