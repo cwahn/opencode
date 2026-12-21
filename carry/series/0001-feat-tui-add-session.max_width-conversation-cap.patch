@@ -1,4 +1,4 @@
-From 8dd53723755eff0d550a2fd192486d548828de95 Mon Sep 17 00:00:00 2001
+From 92584af631fbb5468b592bc687cf6dc4188a4adb Mon Sep 17 00:00:00 2001
 From: cwahn <80148667+cwahn@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 16:05:35 +0900
 Subject: [PATCH 1/5] feat(tui): add session.max_width conversation cap
@@ -378,7 +378,7 @@ index 900c9dbf2f..e1180ae0f8 100644
    terminal: { width: number; height: number }
    sessionID: string
 diff --git a/packages/tui/test/config-v2.test.tsx b/packages/tui/test/config-v2.test.tsx
-index 157d3060a0..fc68ca60c6 100644
+index a6c5830764..d892b14133 100644
 --- a/packages/tui/test/config-v2.test.tsx
 +++ b/packages/tui/test/config-v2.test.tsx
 @@ -6,9 +6,60 @@ import { resolve, ConfigProvider, Info, useConfig, type Interface } from "../src

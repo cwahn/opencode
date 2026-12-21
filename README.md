@@ -13,7 +13,7 @@ Unofficial macOS (arm64) build of [OpenCode](https://github.com/anomalyco/openco
 ## How it works
 
 - `carry/series/` holds the patches; `carry/BASE` is the release they were made against.
-- `.github/workflows/local-build.yml` applies them to an upstream release, runs the tests, builds `opencode v<version>+local` for macOS on a Linux runner, and attests the binary.
-- `carry/opencode-rebuild` is the local update provider. OpenCode's own update check calls it. It starts a build here when a new release appears, retries when GitHub cannot run it, downloads and verifies the result, and installs it only when you run `/update`.
+- `.github/workflows/local-build.yml` applies them to an upstream release, runs the tests, builds `opencode v<version>+cwahn` for macOS on a Linux runner, and attests the binary.
+- `carry/opencode-rebuild` is the local update provider. OpenCode's own update check calls it. It starts a build here when a new release appears, retries when GitHub cannot run it or a download fails, verifies the result, and installs it only when you run `/update`.
 
 `session.max_width` is proposed upstream in [anomalyco/opencode#25142](https://github.com/anomalyco/opencode/issues/25142).

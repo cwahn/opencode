@@ -1,4 +1,4 @@
-From 018c3799a7c583f7cdd56cbb2988a96c37160037 Mon Sep 17 00:00:00 2001
+From 70b7a08ec65ff09af679246b2512345101652d98 Mon Sep 17 00:00:00 2001
 From: cwahn <80148667+cwahn@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 20:05:33 +0900
 Subject: [PATCH 5/5] fix(tui): preserve terminal transparency behind dialogs

@@ -1,4 +1,4 @@
-From 06c06cec5bce91bc6aa5c8b34281531142cbcc25 Mon Sep 17 00:00:00 2001
+From 4676c76e6adc5f9777feb4bc8e52c7fdf8150187 Mon Sep 17 00:00:00 2001
 From: cwahn <80148667+cwahn@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 16:05:36 +0900
 Subject: [PATCH 2/5] fix(tui): shorten resize debounce to 16 ms

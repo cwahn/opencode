@@ -1,18 +1,18 @@
-From 4fb4ca34c49bcc8695492bcede776ea8716672d7 Mon Sep 17 00:00:00 2001
+From 047f63578c9b5171353eee5641a439717a0b4e2f Mon Sep 17 00:00:00 2001
 From: cwahn <80148667+cwahn@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 16:13:21 +0900
 Subject: [PATCH 3/5] feat(cli): add an update provider hook
 
 ---
  packages/cli/src/commands/handlers/upgrade.ts |   4 +-
- packages/cli/src/services/updater.ts          | 151 +++++++++++---
+ packages/cli/src/services/updater.ts          | 154 ++++++++++--
  packages/cli/test/fixture/upgrade.ts          |   1 +
- packages/cli/test/updater-provider.test.ts    | 185 ++++++++++++++++++
+ packages/cli/test/updater-provider.test.ts    | 228 ++++++++++++++++++
  packages/cli/test/upgrade.test.ts             |   6 +
  .../tui/src/context/update-notification.tsx   |  13 +-
- .../tui/test/component/dialog-update.test.tsx |  23 +++
+ .../tui/test/component/dialog-update.test.tsx |  23 ++
  packages/tui/test/fixture/app.ts              |   2 +
- 8 files changed, 357 insertions(+), 28 deletions(-)
+ 8 files changed, 403 insertions(+), 28 deletions(-)
  create mode 100644 packages/cli/test/updater-provider.test.ts
 
 diff --git a/packages/cli/src/commands/handlers/upgrade.ts b/packages/cli/src/commands/handlers/upgrade.ts
@@ -31,7 +31,7 @@ index b29b59302d..59ad79cf4f 100644
          return yield* Effect.fail(
            (yield* updater.managed(Option.getOrUndefined(input.target))) ??
 diff --git a/packages/cli/src/services/updater.ts b/packages/cli/src/services/updater.ts
-index 0c38bab220..cf56d9569c 100644
+index 0c38bab220..f6333d6b12 100644
 --- a/packages/cli/src/services/updater.ts
 +++ b/packages/cli/src/services/updater.ts
 @@ -14,7 +14,8 @@ import { errorMessage } from "../util/error"
@@ -44,7 +44,7 @@ index 0c38bab220..cf56d9569c 100644
  export type CheckResult = RunResult | { readonly type: "unavailable"; readonly message: string }
  
  export class UpgradeError extends Error {
-@@ -47,8 +48,21 @@ const decodeVpPackages = Schema.decodeUnknownOption(
+@@ -47,8 +48,24 @@ const decodeVpPackages = Schema.decodeUnknownOption(
  const decodeManifestVersion = Schema.decodeUnknownOption(
    Schema.fromJsonString(Schema.Struct({ version: Schema.String })),
  )
@@ -54,7 +54,10 @@ index 0c38bab220..cf56d9569c 100644
 +      protocol: Schema.Literal(1),
 +      state: Schema.Literals(["ready", "building", "failed", "idle", "error"]),
 +      latest: Schema.NullOr(Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+$/))),
-+      version: Schema.NullOr(Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+\+local$/))),
++      // Require build metadata so the provider cannot advertise a stock version.
++      version: Schema.NullOr(
++        Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/)),
++      ),
 +      message: Schema.NullOr(Schema.String),
 +      url: Schema.NullOr(Schema.String),
 +    }),
@@ -67,7 +70,7 @@ index 0c38bab220..cf56d9569c 100644
    curl: "The OpenCode installer",
    npm: "npm",
    pnpm: "pnpm",
-@@ -115,8 +129,9 @@ export interface Interface {
+@@ -115,8 +132,9 @@ export interface Interface {
    readonly method: () => Effect.Effect<Method | undefined>
    /** Explains how to update a copy that Volta or mise manages, which `method` leaves undetected. */
    readonly managed: (version?: string) => Effect.Effect<UpgradeError | undefined, Error>
@@ -79,7 +82,7 @@ index 0c38bab220..cf56d9569c 100644
    readonly removal: (
      method: Method,
    ) => { readonly command: ReadonlyArray<string>; readonly run: Effect.Effect<void, Error> } | undefined
-@@ -124,12 +139,18 @@ export interface Interface {
+@@ -124,12 +142,18 @@ export interface Interface {
  
  export class Service extends Context.Service<Service, Interface>()("@opencode/cli/Updater") {}
  
@@ -99,7 +102,7 @@ index 0c38bab220..cf56d9569c 100644
    if ("update" in input) {
      const value = input.update
      if (value === "disable" || value === "notify" || value === "auto") return value
-@@ -195,16 +216,25 @@ const make = Effect.gen(function* () {
+@@ -195,16 +219,25 @@ const make = Effect.gen(function* () {
        : undefined
    const npm = prefixNpm ?? "npm"
  
@@ -128,7 +131,7 @@ index 0c38bab220..cf56d9569c 100644
    const exec = Effect.fnUntraced(function* (command: string[], timeout: Duration.Input = "30 seconds") {
      // The prefix's npm and the package's postinstall run `node` from PATH, which may be missing or belong to another
      // Node install, so put the prefix's own node first.
-@@ -223,10 +253,45 @@ const make = Effect.gen(function* () {
+@@ -223,10 +256,45 @@ const make = Effect.gen(function* () {
            code: result.exitCode,
            stdout: result.stdout.toString("utf8"),
            stderr: result.stderr.toString("utf8"),
@@ -155,7 +158,7 @@ index 0c38bab220..cf56d9569c 100644
 +  const providerMessage = (status: Effect.Success<ReturnType<typeof providerStatus>>) => {
 +    const message =
 +      status.state === "building" && status.latest
-+        ? `v${status.latest} is out; the patched build is in progress`
++        ? `v${status.latest} is out; the patched build is in progress${status.message ? ` (${status.message})` : ""}`
 +        : status.message || `Update provider state: ${status.state}`
 +    return [message, status.url].filter(Boolean).join("\n")
 +  }
@@ -174,7 +177,7 @@ index 0c38bab220..cf56d9569c 100644
    const curlPath = path.resolve(
      global.home,
      ".opencode",
-@@ -398,12 +463,17 @@ const make = Effect.gen(function* () {
+@@ -398,12 +466,17 @@ const make = Effect.gen(function* () {
      return version
    })
  
@@ -198,7 +201,7 @@ index 0c38bab220..cf56d9569c 100644
  
    const managedError = (owner: { name: string; command: string }, target: string) =>
      new UpgradeError({
-@@ -447,7 +517,7 @@ const make = Effect.gen(function* () {
+@@ -447,7 +520,7 @@ const make = Effect.gen(function* () {
    }
  
    const runUpgrade = (input: {
@@ -207,7 +210,7 @@ index 0c38bab220..cf56d9569c 100644
      readonly command: string[]
      readonly displayCommand?: string[]
      readonly title?: string
-@@ -480,9 +550,21 @@ const make = Effect.gen(function* () {
+@@ -480,9 +553,21 @@ const make = Effect.gen(function* () {
      )
    }
  
@@ -230,7 +233,7 @@ index 0c38bab220..cf56d9569c 100644
      const packageName =
        method === "winget"
          ? wingetPackage
-@@ -518,7 +600,7 @@ const make = Effect.gen(function* () {
+@@ -518,7 +603,7 @@ const make = Effect.gen(function* () {
        Effect.gen(function* () {
          // Other OpenCode processes may be installing at the same time. Wait longer than the
          // slowest install (curl runs two 5-minute commands).
@@ -239,7 +242,7 @@ index 0c38bab220..cf56d9569c 100644
          if (method === "bun") {
            // Bun does not prune old versions from its shared package cache.
            yield* fs.makeDirectory(global.cache, { recursive: true })
-@@ -605,7 +687,11 @@ const make = Effect.gen(function* () {
+@@ -605,7 +690,11 @@ const make = Effect.gen(function* () {
    })
  
    const inspect = Effect.fnUntraced(function* () {
@@ -252,7 +255,7 @@ index 0c38bab220..cf56d9569c 100644
        yield* Effect.logInfo("update check skipped", {
          reason: OPENCODE_LOCAL ? "local-install" : "disabled",
          version: OPENCODE_VERSION,
-@@ -613,13 +699,23 @@ const make = Effect.gen(function* () {
+@@ -613,13 +702,23 @@ const make = Effect.gen(function* () {
        })
        return undefined
      }
@@ -270,14 +273,14 @@ index 0c38bab220..cf56d9569c 100644
 +      // A failed build should draw attention even under auto policy, but cannot be installed.
 +      if (status.state === "ready" && status.version && status.version !== current)
 +        return { policy, version: status.version, executable }
-+      if (status.state === "failed" && status.latest && `${status.latest}+local` !== current)
-+        return { policy: "notify" as const, version: `${status.latest}+local`, executable }
++      if (status.state === "failed" && status.version && status.version !== current)
++        return { policy: "notify" as const, version: status.version, executable }
 +      return undefined
 +    }
      const version = yield* latest()
      yield* Effect.logInfo("update check", {
        current,
-@@ -631,7 +727,7 @@ const make = Effect.gen(function* () {
+@@ -631,7 +730,7 @@ const make = Effect.gen(function* () {
        return undefined
      }
      yield* Effect.logInfo("OpenCode update available", { current, latest: version, action: next })
@@ -286,7 +289,7 @@ index 0c38bab220..cf56d9569c 100644
    })
  
    const install = Effect.fnUntraced(function* (version: string) {
-@@ -648,6 +744,7 @@ const make = Effect.gen(function* () {
+@@ -648,6 +747,7 @@ const make = Effect.gen(function* () {
    })
  
    const apply = Effect.fn("cli.updater.apply")(function* (version: string) {
@@ -294,7 +297,7 @@ index 0c38bab220..cf56d9569c 100644
      if (yield* install(version)) return
      const error = yield* managed(version)
      return yield* Effect.fail(
-@@ -660,6 +757,8 @@ const make = Effect.gen(function* () {
+@@ -660,6 +760,8 @@ const make = Effect.gen(function* () {
    })
  
    const check = Effect.fn("cli.updater.check")(function* () {
@@ -303,7 +306,7 @@ index 0c38bab220..cf56d9569c 100644
      if (OPENCODE_LOCAL)
        return {
          type: "unavailable" as const,
-@@ -696,15 +795,21 @@ const make = Effect.gen(function* () {
+@@ -696,15 +798,21 @@ const make = Effect.gen(function* () {
      function* (onInstall: (version: string) => void = () => {}) {
        const result = yield* inspect()
        if (!result) return undefined
@@ -342,10 +345,10 @@ index 9a5b95e0b4..373e35fba8 100644
            record("method")
 diff --git a/packages/cli/test/updater-provider.test.ts b/packages/cli/test/updater-provider.test.ts
 new file mode 100644
-index 0000000000..f763c60c50
+index 0000000000..d3b4c31539
 --- /dev/null
 +++ b/packages/cli/test/updater-provider.test.ts
-@@ -0,0 +1,185 @@
+@@ -0,0 +1,228 @@
 +import { NodeServices } from "@effect/platform-node"
 +import { LayerNode } from "@opencode/util/effect/layer-node"
 +import { EffectFlock } from "@opencode/util/effect-flock"
@@ -361,13 +364,13 @@ index 0000000000..f763c60c50
 +const it = testEffect(NodeServices.layer)
 +const unix = process.platform === "win32" ? it.live.skip : it.live
 +const latest = "2.5.2"
-+const version = `${latest}+local`
++const version = `${latest}+cwahn`
 +const url = "https://example.test/build/12"
 +const status = (state: string) => ({
 +  protocol: 1,
 +  state,
 +  latest: state === "idle" ? null : latest,
-+  version: state === "ready" ? version : null,
++  version: state === "ready" || state === "failed" ? version : null,
 +  message: state === "failed" || state === "error" ? "Build failed" : null,
 +  url: state === "idle" ? null : url,
 +})
@@ -475,6 +478,47 @@ index 0000000000..f763c60c50
 +  )
 +}
 +
++unix("accepts a different build suffix with multiple identifiers", () =>
++  Effect.gen(function* () {
++    const other = `${latest}+team-preview.007`
++    const { updater, commands } = yield* fixture(JSON.stringify({ ...status("ready"), version: other }))
++    expect(yield* updater.run()).toEqual({ ...available, version: other })
++    expect(yield* updater.check()).toEqual({ ...available, version: other })
++    expect(yield* updater.latest("curl")).toBe(other)
++    expect(commands).toEqual([statusArgs, statusArgs, statusArgs])
++  }),
++)
++
++unix("a failed build notifies with the provider version even without a latest release", () =>
++  Effect.gen(function* () {
++    const { updater, commands, setConfig } = yield* fixture(JSON.stringify({ ...status("failed"), latest: null }))
++    yield* setConfig("opencode.jsonc", '{"update":"auto"}')
++    expect(yield* updater.run()).toEqual(available)
++    expect(commands).toEqual([statusArgs])
++  }),
++)
++
++unix("a failed build without a provider version does not notify", () =>
++  Effect.gen(function* () {
++    const { updater, commands } = yield* fixture(JSON.stringify({ ...status("failed"), version: null }))
++    expect(yield* updater.run()).toBeUndefined()
++    expect(yield* updater.check()).toEqual(failed)
++    expect(commands).toEqual([statusArgs, statusArgs])
++  }),
++)
++
++unix("a building status includes provider text before the URL", () =>
++  Effect.gen(function* () {
++    const message = "download failed; retrying at 14:05"
++    const { updater, commands } = yield* fixture(JSON.stringify({ ...status("building"), message }))
++    const expected = unavailable(`v${latest} is out; the patched build is in progress (${message})`)
++    expect(yield* updater.run()).toBeUndefined()
++    expect(yield* updater.check()).toEqual(expected)
++    expect((yield* updater.latest("curl").pipe(Effect.flip)).message).toBe(expected.message)
++    expect(commands).toEqual([statusArgs, statusArgs, statusArgs])
++  }),
++)
++
 +unix("auto installs a ready build and remembers it for the restart prompt", () =>
 +  Effect.gen(function* () {
 +    const { updater, commands, setConfig } = yield* fixture(JSON.stringify(status("ready")))
@@ -518,6 +562,8 @@ index 0000000000..f763c60c50
 +  ["bad JSON", "not json", {}],
 +  ["multiple objects", `${JSON.stringify(status("ready"))}\n{}`, {}],
 +  ["wrong protocol", JSON.stringify({ ...status("ready"), protocol: 2 }), {}],
++  ["stock version without a build suffix", JSON.stringify({ ...status("ready"), version: latest }), {}],
++  ["empty build identifier", JSON.stringify({ ...status("ready"), version: `${version}..preview` }), {}],
 +  ["nonzero status", JSON.stringify(status("ready")), { statusExit: 1 }],
 +] as const) {
 +  unix(`${name} fails closed`, () =>
@@ -582,7 +628,7 @@ index 0b5f942d4b..5f86ce2502 100644
            skip={dismiss}
            install={install}
 diff --git a/packages/tui/test/component/dialog-update.test.tsx b/packages/tui/test/component/dialog-update.test.tsx
-index 60604b15cd..ec3e358a6c 100644
+index 60604b15cd..a64e5908ed 100644
 --- a/packages/tui/test/component/dialog-update.test.tsx
 +++ b/packages/tui/test/component/dialog-update.test.tsx
 @@ -9,10 +9,33 @@ import { Keymap } from "../../src/context/keymap"
@@ -599,7 +645,7 @@ index 60604b15cd..ec3e358a6c 100644
 +    updater: {
 +      remote: false,
 +      subscribe(notify) {
-+        notify({ type: "available", version: "2.5.2+local", recheck: true })
++        notify({ type: "available", version: "2.5.2+cwahn", recheck: true })
 +        return () => {}
 +      },
 +      check: async () => ({ type: "unavailable", message: "The patched build failed." }),
@@ -608,7 +654,7 @@ index 60604b15cd..ec3e358a6c 100644
 +      },
 +    },
 +  })
-+  await app.waitForFrame((frame) => frame.includes("2.5.2+local"))
++  await app.waitForFrame((frame) => frame.includes("2.5.2+cwahn"))
 +  await app.mockInput.typeText("/update")
 +  await app.waitForFrame((frame) => frame.includes("Update OpenCode"))
 +  app.mockInput.pressKey("RETURN")
