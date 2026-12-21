@@ -1,10 +1,12 @@
 """Hermetic provider tests; no GitHub, launchd, or real home directory."""
 
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -21,13 +23,25 @@ loader.exec_module(provider)
 HEAD = "a" * 40
 NEW_HEAD = "b" * 40
 LATEST = "2.5.2"
-TARGET = LATEST + "+local"
+TARGET = LATEST + "+cwahn"
 
 # Trimmed from GET /repos/cwahn/opencode/actions/runs/50013144316/attempts/1/jobs.
 UNASSIGNED_JOBS = json.loads("""{"jobs":[
   {"name":"build","runner_name":"","completed_at":"2026-12-17T08:59:47Z","conclusion":"cancelled","steps":[]},
   {"name":"attest","runner_name":null,"completed_at":"2026-12-17T08:59:48Z","conclusion":"skipped","steps":[]}
 ]}""")
+
+# Trimmed read-only snapshot of the pre-upgrade state (hashes and backup filenames omitted).
+LEGACY_STATE = """{
+  "current": "2.6.5",
+  "status": {"protocol": 1, "state": "failed", "latest": "2.6.6", "version": "2.6.6+local",
+             "message": "gh request timed out", "url": "https://github.com/cwahn/opencode/actions/runs/50596534931"},
+  "staged": {"version": "2.6.5+local", "run": "50541695367/1", "head": "4f42dc1f238b7db299dcad0b19e99639f1771c1e"},
+  "installed": {"version": "2.6.5+local"},
+  "backups": [{"version": "2.6.4+local"}, {"version": "2.6.3+local"}],
+  "fetch_failure": {"run": "50596534931/1", "head": "4f42dc1f238b7db299dcad0b19e99639f1771c1e",
+                    "reason": "gh request timed out"}
+}"""
 
 
 def run(run_id=1, head=HEAD, version=LATEST, status="completed", conclusion="success"):
@@ -61,12 +75,14 @@ class PureLogicTest(unittest.TestCase):
     def test_version_parsing(self):
         self.assertEqual(provider.core_version("2.5.1"), "2.5.1")
         self.assertEqual(provider.core_version(TARGET), LATEST)
+        self.assertEqual(provider.core_version("2.6.5+local"), "2.6.5")
         self.assertEqual(provider.local_version(TARGET), TARGET)
         for invalid in (None, True, "v2.5.1", "2.5.1\n", "2.5.1+LOCAL", "../2.5.1", "2.5.1-beta"):
             with self.subTest(invalid=invalid), self.assertRaises(provider.Problem):
                 provider.core_version(invalid)
         with self.assertRaises(provider.Problem):
             provider.local_version(LATEST)
+        self.assertEqual(provider.artifact_name(TARGET), f"opencode-{LATEST}+cwahn-darwin-arm64")
 
     def test_release_parsing(self):
         self.assertEqual(provider.parse_release({"version": LATEST, "metadata": {"package": "@opencode/cli"}}), LATEST)
@@ -369,7 +385,169 @@ class ProviderTest(unittest.TestCase):
             cached = provider.result("ready", LATEST, TARGET)
             self.rebuild.save("state.json", {"status": cached})
             self.assertEqual(self.rebuild.status("2.5.1"), cached)
+            self.assertEqual(self.rebuild.status(TARGET), provider.result("idle", LATEST))
+            self.assertEqual(self.rebuild.status(LATEST + "+local"), provider.result("idle", LATEST))
         http.assert_not_called()
+
+    def cli(self, *args):
+        out = io.StringIO()
+        with patch.dict(os.environ, OPENCODE_REBUILD_STATE=str(self.rebuild.root)), \
+             patch.object(provider.Path, "home", return_value=self.rebuild.installed.parents[2]), redirect_stdout(out):
+            self.assertEqual(provider.main(args), 0)
+        return out.getvalue()
+
+    @patch.object(provider, "upstream_latest", return_value=LATEST)
+    def test_status_bridge_only_changes_output_including_cached_status(self, _http):
+        with patch.object(self.rebuild, "branch_head", return_value=HEAD), \
+             patch.object(self.rebuild, "matching_run", return_value=run()):
+            self.stage(TARGET)
+            state = self.rebuild.load("state.json")
+            state["staged"].update(head=HEAD, run="1/1")
+            self.rebuild.save("state.json", state)
+            with patch.object(provider, "Provider", return_value=self.rebuild):
+                for current, version in (("2.5.1+local", LATEST + "+local"), ("2.5.1+cwahn", TARGET),
+                                         ("2.5.1", TARGET)):
+                    out = json.loads(self.cli("status", "--json", "--current", current))
+                    self.assertEqual((out["state"], out["version"]), ("ready", version))
+                with self.rebuild.locked():
+                    legacy = json.loads(self.cli("status", "--json", "--current", "2.5.1+local"))
+                    up_to_date = json.loads(self.cli("status", "--json", "--current", TARGET))
+                self.assertEqual(legacy["version"], LATEST + "+local")
+                self.assertEqual(up_to_date, provider.result("idle", LATEST))
+            self.assertEqual(self.rebuild.load("state.json")["status"]["version"], TARGET)
+
+    def test_legacy_state_loads_and_old_failure_is_due_now(self):
+        self.rebuild.root.mkdir()
+        (self.rebuild.root / "state.json").write_text(LEGACY_STATE)
+        state = self.rebuild.load("state.json")
+        head = state["fetch_failure"]["head"]
+        candidate = run(50596534931, head=head, version="2.6.6")
+        with patch.object(self.rebuild, "branch_head", return_value=head), \
+             patch.object(self.rebuild, "matching_run", return_value=candidate), \
+             patch.object(self.rebuild, "has_artifact", return_value=True):
+            self.rebuild.dry_run = True
+            status = self.rebuild.decide(state, state["current"], "2.6.6")
+            self.assertEqual(status["message"], "would kickstart download")
+        self.assertEqual(status["version"], "2.6.6+cwahn")
+        self.assertEqual(provider.cached_status(state, "2.6.5")["version"], "2.6.6+cwahn")
+        self.assertEqual(state["staged"]["version"], "2.6.5+local")
+        self.assertEqual(state["installed"]["version"], "2.6.5+local")
+
+    def test_fetch_retry_schedule_and_verification_cap_reset_for_new_run_or_head(self):
+        candidate = run()
+        for error in (provider.Problem("offline"), provider.VerificationFailure("bad checksum")):
+            state = {}
+            verification = isinstance(error, provider.VerificationFailure)
+            for attempt, delay in enumerate((300, 900, 3600, 3600, 3600), 1):
+                with patch.object(provider.time, "time", return_value=1000):
+                    status = self.rebuild.record_fetch_failure(state, LATEST, TARGET, HEAD, "1/1",
+                                                              candidate["html_url"], error)
+                failure = state["fetch_failure"]
+                self.assertEqual((failure["attempts"], failure["retry_at"]), (attempt, 1000 + delay))
+                with self.subTest(kind=failure["kind"], attempt=attempt):
+                    if verification and attempt >= 3:
+                        self.assertEqual(status["state"], "failed")
+                        self.assertEqual(status["message"], "downloaded build failed verification: bad checksum")
+                    else:
+                        when = datetime.fromtimestamp(1000 + delay).strftime("%H:%M")
+                        self.assertEqual((status["state"], status["message"]),
+                                         ("building", f"download failed ({error}); retrying at {when}"))
+                        self.assertIsNone(provider.fetch_retry_status(failure, LATEST, TARGET, None, 1000 + delay))
+            self.assertEqual(provider.matching_fetch_failure(state, "1/2", HEAD, TARGET), {})
+            self.assertEqual(provider.matching_fetch_failure(state, "1/1", NEW_HEAD, TARGET), {})
+            self.rebuild.record_fetch_failure(state, LATEST, TARGET, NEW_HEAD, "1/1", None, error)
+            self.assertEqual(state["fetch_failure"]["attempts"], 1)
+
+    @patch.object(provider, "upstream_latest", return_value=LATEST)
+    @patch.object(provider.subprocess, "run")
+    def test_kick_bypasses_wait_and_final_failure(self, command, _http):
+        command.return_value = subprocess.CompletedProcess([], 0)
+        candidate = run()
+        with patch.object(self.rebuild, "branch_head", return_value=HEAD), \
+             patch.object(self.rebuild, "matching_run", return_value=candidate), \
+             patch.object(self.rebuild, "has_artifact", return_value=True), \
+             patch.object(provider, "Provider", return_value=self.rebuild):
+            for kind, expected in (("transient", "building"), ("verification", "failed")):
+                state = self.rebuild.load("state.json")
+                state["current"] = "2.5.1"
+                state["fetch_failure"] = dict(run="1/1", head=HEAD, kind=kind, reason="test",
+                                              attempts=3, verification_attempts=3, retry_at=10**10)
+                with self.rebuild.locked():
+                    self.rebuild.save("state.json", state)
+                command.reset_mock()
+                self.assertEqual(self.rebuild.status("2.5.1")["state"], expected)
+                command.assert_not_called()
+                self.assertIn("downloading", self.cli("kick"))
+                command.assert_called_once()
+
+    @patch.object(provider.subprocess, "run", side_effect=subprocess.TimeoutExpired("gh", 1))
+    def test_gh_timeout_messages(self, _command):
+        for args, message in (
+            (("run", "download"), "download from GitHub timed out"),
+            (("attestation", "verify"), "GitHub attestation verification timed out"),
+            (("api", "endpoint"), "gh request timed out"),
+        ):
+            with self.assertRaisesRegex(provider.Problem, message) as err:
+                provider.gh(*args)
+            self.assertNotIsInstance(err.exception, provider.VerificationFailure)
+
+    @patch.object(provider.subprocess, "run")
+    def test_attestation_nonzero_is_verification_except_auth(self, command):
+        command.return_value = subprocess.CompletedProcess([], 1, "", "no attestations found")
+        with self.assertRaises(provider.VerificationFailure):
+            provider.gh("attestation", "verify", "opencode")
+        command.return_value = subprocess.CompletedProcess([], 1, "", "HTTP 401")
+        with self.assertRaisesRegex(provider.Problem, "gh auth unavailable") as err:
+            provider.gh("attestation", "verify", "opencode")
+        self.assertNotIsInstance(err.exception, provider.VerificationFailure)
+
+    @patch.object(provider, "gh", side_effect=provider.Problem("download from GitHub timed out"))
+    def test_fetch_records_transient_download_timeout(self, gh):
+        with self.rebuild.locked():
+            self.rebuild.save("state.json", {"status": provider.result("building", LATEST, TARGET)})
+        with patch.object(self.rebuild, "branch_head", return_value=HEAD), \
+             patch.object(self.rebuild, "matching_run", return_value=run()), \
+             self.assertRaisesRegex(provider.Problem, "download from GitHub timed out"):
+            self.rebuild.fetch()
+        gh.assert_called_once()
+        state = self.rebuild.load("state.json")
+        failure = state["fetch_failure"]
+        self.assertEqual((failure["kind"], failure["attempts"], failure["run"], failure["head"]),
+                         ("transient", 1, "1/1", HEAD))
+        self.assertEqual(state["status"]["state"], "building")
+        self.assertIn("download failed (download from GitHub timed out); retrying at", state["status"]["message"])
+
+    @patch.object(provider, "gh")
+    def test_bad_version_never_stages_binary(self, gh):
+        def write_payload(*args, **_kwargs):
+            if args[:2] == ("run", "download"):
+                directory = Path(args[args.index("-D") + 1])
+                binary = directory / provider.BIN
+                binary.write_bytes(b"test executable")
+                (directory / provider.SUMS).write_text(provider.digest(binary) + "  opencode\n")
+
+        gh.side_effect = write_payload
+        with self.rebuild.locked():
+            self.rebuild.save("state.json", {"status": provider.result("building", LATEST, TARGET)})
+        with patch.object(self.rebuild, "branch_head", return_value=HEAD), \
+             patch.object(self.rebuild, "matching_run", return_value=run()), \
+             patch.object(provider, "ensure_signature"), \
+             patch.object(provider, "binary_version", return_value=LATEST), \
+             patch.object(provider, "atomic_copy") as copy:
+            with self.assertRaises(provider.VerificationFailure):
+                self.rebuild.fetch()
+            copy.assert_not_called()
+        self.assertFalse((self.rebuild.root / "staged").exists())
+        state = self.rebuild.load("state.json")
+        self.assertEqual(state["fetch_failure"]["kind"], "verification")
+        self.assertEqual(state["status"]["state"], "building")
+
+    def test_install_legacy_alias_records_actual_version(self):
+        self.stage(TARGET)
+        self.assertEqual(self.cli("install", LATEST + "+local"), "")
+        self.assertEqual(self.rebuild.installed.read_bytes(), TARGET.encode())
+        self.assertEqual(self.rebuild.load("state.json")["installed"]["version"], TARGET)
+        self.assertIn(f"installed {TARGET}:", (self.rebuild.root / "log").read_text())
 
     @patch.object(provider.subprocess, "run")
     @patch.object(provider, "gh")
@@ -380,6 +558,7 @@ class ProviderTest(unittest.TestCase):
         def gh_call(*args, **_kwargs):
             if args[:2] == ("run", "download"):
                 events.append("download")
+                self.assertEqual(_kwargs["timeout"], 900)
                 self.assertIn(provider.artifact_name(TARGET), args)
                 root = Path(args[args.index("-D") + 1])
                 binary = root / "source"
@@ -389,6 +568,7 @@ class ProviderTest(unittest.TestCase):
                     archive.writestr("opencode.sha256", provider.digest(binary) + "  opencode\n")
                 return
             self.assertEqual(args[:2], ("attestation", "verify"))
+            self.assertEqual(_kwargs["timeout"], 120)
             self.assertIn("--deny-self-hosted-runners", args)
             self.assertEqual(args[args.index("--source-digest") + 1], HEAD)
             self.assertEqual(args[args.index("--source-ref") + 1], "refs/heads/local-build")
@@ -407,18 +587,34 @@ class ProviderTest(unittest.TestCase):
                 binary.write_bytes(b"signed executable")
                 return subprocess.CompletedProcess(args, 0)
             self.assertEqual(args[1:], ["--version"])
-            self.assertEqual(Path(args[0]), self.rebuild.staged_path(TARGET))
+            self.assertEqual(Path(args[0]).parent.parent, self.rebuild.root)
+            self.assertTrue(Path(args[0]).parent.name.startswith(".fetch-"))
+            self.assertFalse(self.rebuild.staged_path(TARGET).exists())
             self.assertEqual(Path(args[0]).read_bytes(), b"signed executable")
             events.append("version")
             return subprocess.CompletedProcess(args, 0, f"opencode v{TARGET}\n", "")
 
         gh.side_effect, command.side_effect = gh_call, execute
         with self.rebuild.locked():
-            self.rebuild.save("state.json", {"status": provider.result("building", LATEST, TARGET, "downloading")})
+            self.rebuild.save("state.json", {"status": provider.result("building", LATEST, TARGET, "downloading"),
+                                             "fetch_failure": {"run": "1/1", "head": HEAD, "reason": "old error"}})
+        directory = self.rebuild.root / "staged"
+        stale = [directory / "2.5.0+local", directory / "2.5.1+cwahn"]
+        unrelated = directory / "notes"
+        for child in [*stale, unrelated]:
+            child.mkdir(parents=True)
+            (child / "opencode").touch()
+        link = directory / "1.0.0+local"
+        link.symlink_to(unrelated, target_is_directory=True)
+        (stale[0] / "nested").symlink_to(unrelated, target_is_directory=True)
         with patch.object(self.rebuild, "branch_head", return_value=HEAD), \
              patch.object(self.rebuild, "matching_run", return_value=candidate):
             self.rebuild.fetch()
             state = self.rebuild.load("state.json")
+            self.assertNotIn("fetch_failure", state)
+            self.assertTrue(all(not child.exists() for child in stale))
+            self.assertTrue(link.is_symlink())
+            self.assertTrue((unrelated / "opencode").is_file())
             self.assertNotEqual(state["staged"]["sha"], state["staged"]["attested_sha"])
             self.assertEqual(state["staged"]["sha"], provider.digest(self.rebuild.staged_path(TARGET)))
             self.assertEqual(self.rebuild.decide(state, "2.5.1", LATEST)["state"], "ready")
@@ -456,7 +652,7 @@ class ProviderTest(unittest.TestCase):
             self.rebuild.installed.parent.mkdir(parents=True)
             self.rebuild.installed.write_bytes(b"stock")
         for core in ("2.5.2", "2.5.3", "2.5.4", "2.5.5"):
-            target = core + "+local"
+            target = core + "+cwahn"
             self.stage(target)
             self.rebuild.install(target)
             if target == TARGET:
@@ -467,10 +663,10 @@ class ProviderTest(unittest.TestCase):
                                         capture_output=True, text=True, timeout=5, check=False)
         self.rebuild.install(target)
         self.assertEqual(len(list((self.rebuild.root / "backups").iterdir())), 2)
-        for restored in (b"2.5.4+local", b"2.5.3+local"):
+        for restored in (b"2.5.4+cwahn", b"2.5.3+cwahn"):
             self.rebuild.rollback()
             self.assertEqual(self.rebuild.installed.read_bytes(), restored)
-        with self.assertRaisesRegex(provider.Problem, r"no \+local backup"):
+        with self.assertRaisesRegex(provider.Problem, "no patched backup"):
             self.rebuild.rollback()
 
     @patch.object(provider.subprocess, "run")
@@ -488,7 +684,7 @@ class ProviderTest(unittest.TestCase):
         self.rebuild.save("state.json", state)
         self.rebuild.rollback()
         self.assertEqual(self.rebuild.installed.read_bytes(), b"hand-built")
-        with self.assertRaisesRegex(provider.Problem, r"no \+local backup"):
+        with self.assertRaisesRegex(provider.Problem, "no patched backup"):
             self.rebuild.rollback()
 
 

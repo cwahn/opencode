@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Upstream version without v or +local
+        description: Upstream version (omit v and +cwahn)
         required: true
         type: string
 
@@ -16,6 +16,8 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      SUFFIX: '+cwahn'
     permissions:
       contents: read
     outputs:
@@ -29,7 +31,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid version" >&2; exit 1; }
-          printf 'ref=refs/tags/v%s\nartifact=opencode-%s+local-darwin-arm64\n' "$VERSION" "$VERSION" >> "$GITHUB_OUTPUT"
+          printf 'ref=refs/tags/v%s\nartifact=opencode-%s%s-darwin-arm64\n' "$VERSION" "$VERSION" "$SUFFIX" >> "$GITHUB_OUTPUT"
           printf 'VERSION=%s\n' "$VERSION" >> "$GITHUB_ENV"
 
       - name: Check out upstream
@@ -128,7 +130,7 @@ jobs:
               pwsh scripts/web.ps1 -NoServe -FastRelease
             )
           fi
-          OPENCODE_CHANNEL=latest OPENCODE_VERSION="$VERSION+local" OPENCODE_TARGET=darwin-arm64 \
+          OPENCODE_CHANNEL=latest OPENCODE_VERSION="$VERSION$SUFFIX" OPENCODE_TARGET=darwin-arm64 \
             bun run script/build.ts
 
       - name: Verify binary
@@ -169,7 +171,7 @@ jobs:
           echo "$kind"
           [[ "$kind" =~ ^Mach-O\ 64-bit\ (arm64\ executable|executable\ arm64)([[:space:],]|$) ]] \
             || { echo "Unexpected binary format" >&2; exit 1; }
-          grep -aFq -- "$VERSION+local" opencode || { echo "Missing version $VERSION+local" >&2; exit 1; }
+          grep -aFq -- "$VERSION$SUFFIX" opencode || { echo "Missing version $VERSION$SUFFIX" >&2; exit 1; }
           if command -v codesign >/dev/null; then
             codesign --verify --strict --verbose opencode || echo "Not validly signed; the Mac provider will re-sign"
           fi

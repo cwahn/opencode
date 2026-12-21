@@ -12,11 +12,7 @@
         <string>fetch</string>
     </array>
     <key>ProcessType</key>
-    <string>Background</string>
-    <key>Nice</key>
-    <integer>10</integer>
-    <key>LowPriorityIO</key>
-    <true/>
+    <string>Standard</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
