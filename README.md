@@ -9,6 +9,7 @@ Unofficial macOS (arm64) build of [OpenCode](https://github.com/anomalyco/openco
 - **Update provider (`update_provider`)**: `/update` and `opencode upgrade` install this patched build instead of the stock release, and fail rather than fall back to stock.
 - **Prompt edge on translucent terminals**: fills the prompt's bottom edge with background cells instead of half-block glyphs, which translucent terminals draw opaque.
 - **Dialog backdrop on transparent themes**: dims the content behind a dialog instead of painting an opaque scrim, so terminal transparency shows through.
+- **Patient service health check**: a client waits 20 s per probe, not 2 s, before it replaces an unresponsive background service, so an overloaded machine doesn't cut off running sessions.
 
 ## How it works
 

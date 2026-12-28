@@ -1,0 +1,28 @@
+From 4a8ee5f709f876210972184b69009d63978213ef Mon Sep 17 00:00:00 2001
+From: cwahn <80148667+cwahn@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 16:32:55 +0900
+Subject: [PATCH] fix(client): wait 20 s per health probe before replacing the
+ service
+
+---
+ packages/client/src/service-timing.ts | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/packages/client/src/service-timing.ts b/packages/client/src/service-timing.ts
+index 5b48aed54a..f72f8fda14 100644
+--- a/packages/client/src/service-timing.ts
++++ b/packages/client/src/service-timing.ts
+@@ -18,7 +18,9 @@ const stopPollInterval = 50
+ // the connection is refused; both variants give up after promiseTimeout of wall-clock time.
+ export const defaultEnsureTiming: EnsureTiming = {
+   pollInterval: 25,
+-  requestTimeout: 2_000,
++  // Three timed-out probes in a row replace the service, which cuts off every running session. An overloaded
++  // machine can take well over 2 s to answer, so only treat a much longer silence as a hang.
++  requestTimeout: 20_000,
+   spawnDelay: 5_000,
+   maxSpawnDelay: 30_000,
+   promiseTimeout: 120_000,
+-- 
+2.50.1 (Apple Git-155)
+
