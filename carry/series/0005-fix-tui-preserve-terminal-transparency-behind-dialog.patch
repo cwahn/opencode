@@ -1,14 +1,14 @@
-From 70b7a08ec65ff09af679246b2512345101652d98 Mon Sep 17 00:00:00 2001
+From feda68d20298c6f60da7bd61df1e593d024e127d Mon Sep 17 00:00:00 2001
 From: cwahn <80148667+cwahn@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 20:05:33 +0900
-Subject: [PATCH 5/5] fix(tui): preserve terminal transparency behind dialogs
+Subject: [PATCH 5/7] fix(tui): preserve terminal transparency behind dialogs
 
 ---
  packages/tui/src/ui/dialog.tsx | 33 ++++++++++++++++++++++++++++++---
  1 file changed, 30 insertions(+), 3 deletions(-)
 
 diff --git a/packages/tui/src/ui/dialog.tsx b/packages/tui/src/ui/dialog.tsx
-index 32eb4ded4f..47c7256ac4 100644
+index da82f3c34b..ab67c83aad 100644
 --- a/packages/tui/src/ui/dialog.tsx
 +++ b/packages/tui/src/ui/dialog.tsx
 @@ -15,7 +15,16 @@ import {

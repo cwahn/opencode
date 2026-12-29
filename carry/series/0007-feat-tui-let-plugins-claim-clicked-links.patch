@@ -1,0 +1,398 @@
+From f05a2544597e8bb8535691f60760f25d16e9268b Mon Sep 17 00:00:00 2001
+From: cwahn <80148667+cwahn@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 20:09:30 +0900
+Subject: [PATCH 7/7] feat(tui): let plugins claim clicked links
+
+---
+ packages/plugin/src/tui/context.ts      |  11 ++
+ packages/tui/src/app.tsx                |   5 +-
+ packages/tui/src/plugin/api.tsx         |  22 +++-
+ packages/tui/src/plugin/context.tsx     |  24 +++-
+ packages/tui/test/fixture/app.ts        |   3 +-
+ packages/tui/test/plugin-links.test.tsx | 162 ++++++++++++++++++++++++
+ 6 files changed, 219 insertions(+), 8 deletions(-)
+ create mode 100644 packages/tui/test/plugin-links.test.tsx
+
+diff --git a/packages/plugin/src/tui/context.ts b/packages/plugin/src/tui/context.ts
+index b4f60ff24d..c80cc0fb1a 100644
+--- a/packages/plugin/src/tui/context.ts
++++ b/packages/plugin/src/tui/context.ts
+@@ -269,6 +269,8 @@ export type SlotClaim<Path extends SlotPath = SlotPath> = Path extends SlotPath
+ export interface App {
+   readonly version: string
+   readonly channel: string
++  /** Whether the TUI's server runs on this machine. */
++  readonly localServer: boolean
+ }
+ 
+ export type ToastVariant = "info" | "success" | "warning" | "error"
+@@ -492,9 +494,18 @@ export interface Keymap {
+   }
+ }
+ 
++export type LinkTarget = { readonly type: "url"; readonly url: string }
++
+ export interface UI {
+   readonly dialog: Dialog
+   readonly toast: Toast
++  readonly links: {
++    /**
++     * Offers clicked non-HTTP(S) links with their raw href. The first handler to return true
++     * claims the link. The handler is removed on deactivation or by calling the returned function.
++     */
++    register(handler: (link: LinkTarget) => boolean): () => void
++  }
+   readonly format: {
+     path(value: string): string
+   }
+diff --git a/packages/tui/src/app.tsx b/packages/tui/src/app.tsx
+index 5882c62735..d708f3a756 100644
+--- a/packages/tui/src/app.tsx
++++ b/packages/tui/src/app.tsx
+@@ -1486,7 +1486,10 @@ function App() {
+       }}
+       onMouseUp={(event) => {
+         const url = clickedLink(renderer, event)
+-        if (url) return void openUrl(url).catch(toast.error)
++        if (url) {
++          if (!/^https?:/i.test(url) && plugins.claimLink({ type: "url", url })) return
++          return void openUrl(url).catch(toast.error)
++        }
+         Selection.copyOnSelectRelease(event, renderer, toast, clipboard, Config.copyMode(config.data))
+       }}
+     >
+diff --git a/packages/tui/src/plugin/api.tsx b/packages/tui/src/plugin/api.tsx
+index 4383e0b384..24524acf76 100644
+--- a/packages/tui/src/plugin/api.tsx
++++ b/packages/tui/src/plugin/api.tsx
+@@ -18,6 +18,7 @@ import type {
+   Dialog,
+   DialogSelectOptions,
+   InlineMathRenderer,
++  LinkTarget,
+   Page,
+   SlotClaim,
+   SlotMap,
+@@ -31,7 +32,7 @@ import { useClient } from "../context/client"
+ import { useData } from "../context/data"
+ import { Keymap } from "../context/keymap"
+ import { useRoute } from "../context/route"
+-import { useTuiApp, useTuiPaths } from "../context/runtime"
++import { useTuiApp, useTuiPaths, useTuiTerminalEnvironment } from "../context/runtime"
+ import { useLocation } from "../context/location"
+ import { useThemes } from "../context/theme"
+ import { DialogAlert } from "../ui/dialog-alert"
+@@ -49,6 +50,7 @@ import { errorMessage } from "../util/error"
+ import { abbreviateHome } from "../util/path-format"
+ 
+ export type Dispose = () => Promise<void>
++export type LinkHandler = (link: LinkTarget) => boolean
+ 
+ // Slot inputs erased to their union: the registry stores one render shape
+ // regardless of which path a claim targets.
+@@ -82,7 +84,7 @@ export type Registry = {
+ 
+ // The host services a plugin context adapts. Collected once by the provider
+ // (hooks must run during component setup) and shared by every activation.
+-export function usePluginHost() {
++export function usePluginHost(registerLink: (id: string, handler: LinkHandler) => () => void) {
+   return {
+     owner: getOwner(),
+     renderer: useRenderer(),
+@@ -93,6 +95,8 @@ export function usePluginHost() {
+     shortcuts: Keymap.useShortcuts(),
+     keymapState: Keymap.useState(),
+     app: useTuiApp(),
++    localServer: useTuiTerminalEnvironment().localServer === true,
++    registerLink,
+     paths: useTuiPaths(),
+     location: useLocation(),
+     themes: useThemes(),
+@@ -179,7 +183,7 @@ export function createPluginContext(input: {
+     get location() {
+       return host.location.current
+     },
+-    app: { version: host.app.version, channel: host.app.channel },
++    app: { version: host.app.version, channel: host.app.channel, localServer: host.localServer },
+     renderer: host.renderer,
+     client: host.client.api,
+     data: host.data,
+@@ -234,6 +238,18 @@ export function createPluginContext(input: {
+     ui: {
+       dialog: dialogApi,
+       toast: toastApi,
++      links: {
++        register(handler) {
++          const active = cleanups
++          if (!active) return () => {}
++          const remove = host.registerLink(input.id, handler)
++          active.add(remove)
++          return () => {
++            active.delete(remove)
++            remove()
++          }
++        },
++      },
+       format: {
+         path: (value) => abbreviateHome(value, host.paths.home),
+       },
+diff --git a/packages/tui/src/plugin/context.tsx b/packages/tui/src/plugin/context.tsx
+index 08698ec76b..27078981f6 100644
+--- a/packages/tui/src/plugin/context.tsx
++++ b/packages/tui/src/plugin/context.tsx
+@@ -16,7 +16,7 @@ import {
+ import path from "path"
+ import { stat } from "fs/promises"
+ import { fileURLToPath } from "url"
+-import type { InlineMathRenderer, Page } from "@opencode/plugin/tui/context"
++import type { InlineMathRenderer, LinkTarget, Page } from "@opencode/plugin/tui/context"
+ import { Host } from "@opencode/plugin/host"
+ import { resolveSlots, type Claim } from "./structure"
+ import { createStore, produce, reconcile as reconcileStore, unwrap } from "solid-js/store"
+@@ -26,12 +26,13 @@ import { useConfig } from "../config"
+ import { useTuiLifecycle } from "../context/runtime"
+ import { useClient } from "../context/client"
+ import { useData } from "../context/data"
+-import { errorMessage } from "../util/error"
++import { errorFormat, errorMessage } from "../util/error"
+ import {
+   createPluginContext,
+   INLINE_MATH,
+   usePluginHost,
+   type Dispose,
++  type LinkHandler,
+   type RegisteredSlot,
+   type RegistryKind,
+   type SlotRender,
+@@ -72,6 +73,7 @@ type Value = {
+   readonly markdown: () => MarkdownOptions["renderBlock"]
+   /** The inline math renderer of the last active plugin that registered one. */
+   readonly inlineMath: () => InlineMathRenderer | undefined
++  readonly claimLink: (link: LinkTarget) => boolean
+   readonly activate: (id: string) => Promise<boolean>
+   readonly deactivate: (id: string) => Promise<boolean>
+ }
+@@ -97,7 +99,13 @@ type Trace = <T>(stage: string, tags: LogTags, task: () => Promise<T>) => Promis
+ export const PluginContext = createContext<Value>()
+ 
+ export function PluginProvider(props: ParentProps<{ packages: PackageSource; directories: string[] }>) {
+-  const host = usePluginHost()
++  // Unlike slots, links follow registration time across plugins, not plugin enable order.
++  const links = new Set<{ id: string; handler: LinkHandler }>()
++  const host = usePluginHost((id, handler) => {
++    const entry = { id, handler }
++    links.add(entry)
++    return () => links.delete(entry)
++  })
+   const log = useLog({ component: "plugin" })
+   const config = useConfig()
+   const lifecycle = useTuiLifecycle()
+@@ -626,6 +634,16 @@ export function PluginProvider(props: ParentProps<{ packages: PackageSource; dir
+         slots: { register: registerSlot, resolved },
+         markdown,
+         inlineMath,
++        claimLink: (link) =>
++          [...links].some((entry) => {
++            if (!links.has(entry) || !store.registrations[entry.id]?.active) return false
++            try {
++              return entry.handler(link) === true
++            } catch (error) {
++              log.warn("plugin link handler failed", { plugin: entry.id, error: errorFormat(error) })
++              return false
++            }
++          }),
+         // Manual dialog toggles join the same chain as reconciles so a
+         // toggle mid-reload cannot mix registrations across generations.
+         activate: (id) => enqueue(() => activate(id)),
+diff --git a/packages/tui/test/fixture/app.ts b/packages/tui/test/fixture/app.ts
+index 8e71ffcc54..7f3b63da38 100644
+--- a/packages/tui/test/fixture/app.ts
++++ b/packages/tui/test/fixture/app.ts
+@@ -14,6 +14,7 @@ export async function createAppFixture(
+     targetFps?: number
+     maxFps?: number
+     reconnectDelay?: number
++    localServer?: boolean
+     state?: string
+     config?: Config.Info
+     args?: TuiInput["args"]
+@@ -52,7 +53,7 @@ export async function createAppFixture(
+   const task = Effect.runPromise(
+     run({
+       app: { name: "test", version: "test", channel: "test" },
+-      server: { endpoint: { url: server.url.toString() } },
++      server: { endpoint: { url: server.url.toString() }, local: input.localServer },
+       config: {
+         get: async () => config,
+         update: async (mutate) => {
+diff --git a/packages/tui/test/plugin-links.test.tsx b/packages/tui/test/plugin-links.test.tsx
+new file mode 100644
+index 0000000000..4f57d7c62d
+--- /dev/null
++++ b/packages/tui/test/plugin-links.test.tsx
+@@ -0,0 +1,162 @@
++import { expect, spyOn, test } from "bun:test"
++import path from "node:path"
++import type { SessionInfo, SessionMessageAssistant } from "@opencode/client"
++import type { Context, LinkTarget } from "@opencode/plugin/tui/context"
++import { InputRenderable } from "@opentui/core"
++import { createAppFixture } from "./fixture/app"
++import { tmpdir } from "./fixture/fixture"
++import { waitForHighlightedFrame } from "./fixture/frame"
++import { directory, json } from "./fixture/tui-client"
++
++const web = [
++  ["plain-http", "http://example.test/a%20b"],
++  ["secure-http", "https://example.test/?x=%2F"],
++  ["upper-http", "HTTP://EXAMPLE.test/a%20b"],
++] as const
++const relative = ["relative-path", "src/a%20b.ts:12"] as const
++const pluginID = "fixture.link-probe"
++const contextEvent = `${pluginID}:context`
++
++async function fixture(root: string, links: readonly (readonly [string, string])[], localServer?: boolean) {
++  const plugin = path.join(root, "link-probe")
++  await Bun.write(
++    path.join(plugin, "tui.ts"),
++    `export default {
++      id: ${JSON.stringify(pluginID)},
++      setup(context) {
++        const receive = (callback) => callback(context)
++        context.renderer.on(${JSON.stringify(contextEvent)}, receive)
++        return () => { context.renderer.off(${JSON.stringify(contextEvent)}, receive) }
++      },
++    }`,
++  )
++  const session = {
++    id: `ses_links_${crypto.randomUUID()}`,
++    title: "Plugin links",
++    projectID: "proj_test",
++    location: { directory },
++    cost: 0,
++    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
++    time: { created: 1, updated: 3 },
++  } satisfies SessionInfo
++  const message = {
++    id: "msg_links",
++    type: "assistant",
++    agent: "build",
++    model: { providerID: "fixture", id: "model" },
++    content: [{ type: "text", text: links.map(([label, href]) => `[${label}](${href})`).join("  ") }],
++    time: { created: 2, completed: 3 },
++  } satisfies SessionMessageAssistant
++  return createAppFixture({
++    width: 100,
++    height: 24,
++    localServer,
++    config: { animations: false, plugins: [plugin], session: { sidebar: "hide" }, tabs: { enabled: false } },
++    args: { sessionID: session.id },
++    fetch: (request) => {
++      if (request.pathname === `/api/session/${session.id}`) return json({ data: session })
++      if (request.pathname === `/api/session/${session.id}/message`) return json({ data: [message], cursor: {} })
++      if (request.pathname === `/api/session/${session.id}/inbox`) return json({ data: [] })
++    },
++  })
++}
++
++type Fixture = Awaited<ReturnType<typeof fixture>>
++
++function pluginContext(setup: Fixture) {
++  let result: Context | undefined
++  setup.renderer.emit(contextEvent, (context: Context) => (result = context))
++  if (!result) throw new Error("Link probe plugin is not active")
++  return result
++}
++
++async function click(setup: Fixture, [label, href]: readonly [string, string]) {
++  await waitForHighlightedFrame(setup, (frame) => frame.includes(label))
++  const rows = setup.captureCharFrame().split("\n")
++  const y = rows.findIndex((row) => row.includes(label))
++  const x = rows[y]!.indexOf(label)
++  expect(setup.renderer.getLinkAt(x, y)).toBe(href)
++  setup.renderer.clearSelection()
++  await setup.mockMouse.click(x, y)
++}
++
++test("HTTP and HTTPS transcript links bypass the plugins and reach the opener unchanged", async () => {
++  // Observe the browser boundary without launching a browser, even on a regression.
++  using opener = spyOn(await import("@opencode/util/open"), "openUrl").mockResolvedValue(undefined as never)
++  await using root = await tmpdir()
++  await using setup = await fixture(root.path, web, true)
++  await setup.ready
++  await waitForHighlightedFrame(setup, (frame) => frame.includes(web[0][0]))
++  const context = pluginContext(setup)
++  expect(context.app.localServer).toBe(true)
++  const seen: LinkTarget[] = []
++  context.ui.links.register((link) => {
++    seen.push(link)
++    return true
++  })
++
++  for (const link of web) await click(setup, link)
++  expect(seen).toEqual([])
++  expect(opener.mock.calls).toEqual(web.map(([, href]) => [href]))
++})
++
++test("relative Markdown links go to handlers in order until claimed, then fall through as handlers are removed", async () => {
++  using opener = spyOn(await import("@opencode/util/open"), "openUrl").mockResolvedValue(undefined as never)
++  await using root = await tmpdir()
++  await using setup = await fixture(root.path, [relative])
++  await setup.ready
++  await waitForHighlightedFrame(setup, (frame) => frame.includes(relative[0]))
++  const context = pluginContext(setup)
++  expect(context.app.localServer).toBe(false)
++  const seen: [string, LinkTarget][] = []
++  const first = context.ui.links.register((link) => {
++    seen.push(["first", link])
++    return false
++  })
++  const throwing = context.ui.links.register((link) => {
++    seen.push(["throws", link])
++    throw new Error("Test handler")
++  })
++  const claim = context.ui.links.register((link) => {
++    seen.push(["claims", link])
++    return true
++  })
++  context.ui.links.register((link) => {
++    seen.push(["last", link])
++    return false
++  })
++
++  const raw: LinkTarget = { type: "url", url: relative[1] }
++  await click(setup, relative)
++  expect(seen.splice(0)).toEqual([
++    ["first", raw],
++    ["throws", raw],
++    ["claims", raw],
++  ])
++  expect(opener).not.toHaveBeenCalled()
++
++  first()
++  claim()
++  await click(setup, relative)
++  expect(seen.splice(0)).toEqual([
++    ["throws", raw],
++    ["last", raw],
++  ])
++  expect(opener.mock.calls).toEqual([[relative[1]]])
++
++  throwing()
++  context.keymap.dispatch("plugins.list")
++  await setup.waitForFrame(
++    (frame) => frame.includes(pluginID) && setup.renderer.currentFocusedRenderable instanceof InputRenderable,
++  )
++  setup.mockInput.pressEnter()
++  await setup.waitForFrame((frame) => frame.includes("inactive, local"))
++  // Re-enable the plugin to make sure deactivation removed the old handler rather than just hiding it.
++  setup.mockInput.pressEnter()
++  await setup.waitForFrame((frame) => frame.includes(pluginID) && !frame.includes("inactive, local"))
++  setup.mockInput.pressEscape()
++  await setup.waitForFrame((frame) => !frame.includes(pluginID))
++  await click(setup, relative)
++  expect(seen).toEqual([])
++  expect(opener.mock.calls).toEqual([[relative[1]], [relative[1]]])
++})
+-- 
+2.50.1 (Apple Git-155)
+

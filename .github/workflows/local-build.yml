@@ -98,7 +98,7 @@ jobs:
           (
             cd packages/tui
             tests=()
-            for file in ./test/session-width.test.tsx ./test/config-v2.test.tsx; do
+            for file in ./test/session-width.test.tsx ./test/config-v2.test.tsx ./test/plugin-links.test.tsx; do
               if [[ -f "$file" ]]; then tests+=("$file"); fi
             done
             if ((${#tests[@]})); then bun test "${tests[@]}"; fi

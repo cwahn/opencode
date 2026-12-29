@@ -1,8 +1,8 @@
-From 4a8ee5f709f876210972184b69009d63978213ef Mon Sep 17 00:00:00 2001
+From 05597ef8b7710a7ea0d4cb4986cc16324345e9e1 Mon Sep 17 00:00:00 2001
 From: cwahn <80148667+cwahn@users.noreply.github.com>
 Date: Mon, 28 Dec 2026 16:32:55 +0900
-Subject: [PATCH] fix(client): wait 20 s per health probe before replacing the
- service
+Subject: [PATCH 6/7] fix(client): wait 20 s per health probe before replacing
+ the service
 
 ---
  packages/client/src/service-timing.ts | 4 +++-

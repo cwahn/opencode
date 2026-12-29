@@ -1,7 +1,7 @@
-From 047f63578c9b5171353eee5641a439717a0b4e2f Mon Sep 17 00:00:00 2001
+From 4bdb9f45a6df8d6523e08f25b36661ac428f9a71 Mon Sep 17 00:00:00 2001
 From: cwahn <80148667+cwahn@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 16:13:21 +0900
-Subject: [PATCH 3/5] feat(cli): add an update provider hook
+Subject: [PATCH 3/7] feat(cli): add an update provider hook
 
 ---
  packages/cli/src/commands/handlers/upgrade.ts |   4 +-
@@ -31,7 +31,7 @@ index b29b59302d..59ad79cf4f 100644
          return yield* Effect.fail(
            (yield* updater.managed(Option.getOrUndefined(input.target))) ??
 diff --git a/packages/cli/src/services/updater.ts b/packages/cli/src/services/updater.ts
-index 0c38bab220..f6333d6b12 100644
+index 13b18f760a..8796e3f145 100644
 --- a/packages/cli/src/services/updater.ts
 +++ b/packages/cli/src/services/updater.ts
 @@ -14,7 +14,8 @@ import { errorMessage } from "../util/error"
@@ -102,7 +102,7 @@ index 0c38bab220..f6333d6b12 100644
    if ("update" in input) {
      const value = input.update
      if (value === "disable" || value === "notify" || value === "auto") return value
-@@ -195,16 +219,25 @@ const make = Effect.gen(function* () {
+@@ -201,16 +225,25 @@ const make = Effect.gen(function* () {
        : undefined
    const npm = prefixNpm ?? "npm"
  
@@ -131,7 +131,7 @@ index 0c38bab220..f6333d6b12 100644
    const exec = Effect.fnUntraced(function* (command: string[], timeout: Duration.Input = "30 seconds") {
      // The prefix's npm and the package's postinstall run `node` from PATH, which may be missing or belong to another
      // Node install, so put the prefix's own node first.
-@@ -223,10 +256,45 @@ const make = Effect.gen(function* () {
+@@ -229,10 +262,45 @@ const make = Effect.gen(function* () {
            code: result.exitCode,
            stdout: result.stdout.toString("utf8"),
            stderr: result.stderr.toString("utf8"),
@@ -174,10 +174,10 @@ index 0c38bab220..f6333d6b12 100644
 +    return undefined
 +  })
 +
-   const curlPath = path.resolve(
-     global.home,
-     ".opencode",
-@@ -398,12 +466,17 @@ const make = Effect.gen(function* () {
+   const suffix = process.platform === "win32" ? ".exe" : ""
+   const curlBinaries = yield* Effect.forEach(["opencode", "opencode-server"], (name) => {
+     const file = path.resolve(global.home, ".opencode", "bin", `${name}${suffix}`)
+@@ -403,12 +471,17 @@ const make = Effect.gen(function* () {
      return version
    })
  
@@ -201,7 +201,7 @@ index 0c38bab220..f6333d6b12 100644
  
    const managedError = (owner: { name: string; command: string }, target: string) =>
      new UpgradeError({
-@@ -447,7 +520,7 @@ const make = Effect.gen(function* () {
+@@ -448,7 +521,7 @@ const make = Effect.gen(function* () {
    }
  
    const runUpgrade = (input: {
@@ -210,7 +210,7 @@ index 0c38bab220..f6333d6b12 100644
      readonly command: string[]
      readonly displayCommand?: string[]
      readonly title?: string
-@@ -480,9 +553,21 @@ const make = Effect.gen(function* () {
+@@ -481,9 +554,21 @@ const make = Effect.gen(function* () {
      )
    }
  
@@ -233,7 +233,7 @@ index 0c38bab220..f6333d6b12 100644
      const packageName =
        method === "winget"
          ? wingetPackage
-@@ -518,7 +603,7 @@ const make = Effect.gen(function* () {
+@@ -519,7 +604,7 @@ const make = Effect.gen(function* () {
        Effect.gen(function* () {
          // Other OpenCode processes may be installing at the same time. Wait longer than the
          // slowest install (curl runs two 5-minute commands).
@@ -242,7 +242,7 @@ index 0c38bab220..f6333d6b12 100644
          if (method === "bun") {
            // Bun does not prune old versions from its shared package cache.
            yield* fs.makeDirectory(global.cache, { recursive: true })
-@@ -605,7 +690,11 @@ const make = Effect.gen(function* () {
+@@ -606,7 +691,11 @@ const make = Effect.gen(function* () {
    })
  
    const inspect = Effect.fnUntraced(function* () {
@@ -255,7 +255,7 @@ index 0c38bab220..f6333d6b12 100644
        yield* Effect.logInfo("update check skipped", {
          reason: OPENCODE_LOCAL ? "local-install" : "disabled",
          version: OPENCODE_VERSION,
-@@ -613,13 +702,23 @@ const make = Effect.gen(function* () {
+@@ -614,13 +703,23 @@ const make = Effect.gen(function* () {
        })
        return undefined
      }
@@ -280,7 +280,7 @@ index 0c38bab220..f6333d6b12 100644
      const version = yield* latest()
      yield* Effect.logInfo("update check", {
        current,
-@@ -631,7 +730,7 @@ const make = Effect.gen(function* () {
+@@ -632,7 +731,7 @@ const make = Effect.gen(function* () {
        return undefined
      }
      yield* Effect.logInfo("OpenCode update available", { current, latest: version, action: next })
@@ -289,7 +289,7 @@ index 0c38bab220..f6333d6b12 100644
    })
  
    const install = Effect.fnUntraced(function* (version: string) {
-@@ -648,6 +747,7 @@ const make = Effect.gen(function* () {
+@@ -649,6 +748,7 @@ const make = Effect.gen(function* () {
    })
  
    const apply = Effect.fn("cli.updater.apply")(function* (version: string) {
@@ -297,7 +297,7 @@ index 0c38bab220..f6333d6b12 100644
      if (yield* install(version)) return
      const error = yield* managed(version)
      return yield* Effect.fail(
-@@ -660,6 +760,8 @@ const make = Effect.gen(function* () {
+@@ -661,6 +761,8 @@ const make = Effect.gen(function* () {
    })
  
    const check = Effect.fn("cli.updater.check")(function* () {
@@ -306,7 +306,7 @@ index 0c38bab220..f6333d6b12 100644
      if (OPENCODE_LOCAL)
        return {
          type: "unavailable" as const,
-@@ -696,15 +798,21 @@ const make = Effect.gen(function* () {
+@@ -697,15 +799,21 @@ const make = Effect.gen(function* () {
      function* (onInstall: (version: string) => void = () => {}) {
        const result = yield* inspect()
        if (!result) return undefined

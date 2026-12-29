@@ -1,20 +1,20 @@
-From 92584af631fbb5468b592bc687cf6dc4188a4adb Mon Sep 17 00:00:00 2001
+From 1e0b7a4e4138134852c779c72324ce089870a2ee Mon Sep 17 00:00:00 2001
 From: cwahn <80148667+cwahn@users.noreply.github.com>
 Date: Sat, 12 Dec 2026 16:05:35 +0900
-Subject: [PATCH 1/5] feat(tui): add session.max_width conversation cap
+Subject: [PATCH 1/7] feat(tui): add session.max_width conversation cap
 
 ---
  packages/cli/test/config.test.ts              |  28 +++
  packages/tui/src/component/dialog-config.tsx  |  21 ++-
  packages/tui/src/config/index.tsx             |   3 +
  packages/tui/src/routes/session/form.tsx      |   6 +-
- packages/tui/src/routes/session/index.tsx     |  41 ++++-
+ packages/tui/src/routes/session/index.tsx     |  48 ++++-
  .../tui/src/routes/session/permission.tsx     |  21 ++-
  .../tui/src/routes/session/render-context.tsx |   4 +-
  packages/tui/test/config-v2.test.tsx          |  51 ++++++
  packages/tui/test/fixture/session.ts          | 173 ++++++++++++++++++
  packages/tui/test/session-width.test.tsx      | 149 +++++++++++++++
- 10 files changed, 477 insertions(+), 20 deletions(-)
+ 10 files changed, 484 insertions(+), 20 deletions(-)
  create mode 100644 packages/tui/test/fixture/session.ts
  create mode 100644 packages/tui/test/session-width.test.tsx
 
@@ -65,7 +65,7 @@ index 8827896bad..12e0782365 100644
    const state = { done: false }
    const outcome = await Promise.race([
 diff --git a/packages/tui/src/component/dialog-config.tsx b/packages/tui/src/component/dialog-config.tsx
-index e6cb511b05..4cb0294966 100644
+index 7bcc959085..6292ad6069 100644
 --- a/packages/tui/src/component/dialog-config.tsx
 +++ b/packages/tui/src/component/dialog-config.tsx
 @@ -78,6 +78,16 @@ export const settings: Setting[] = [
@@ -112,10 +112,10 @@ index e6cb511b05..4cb0294966 100644
        .catch(toast.error)
        .finally(() => setSaving(false))
 diff --git a/packages/tui/src/config/index.tsx b/packages/tui/src/config/index.tsx
-index 546462f3ee..1d4d4352d0 100644
+index 39a7c8c3e3..f11c016b56 100644
 --- a/packages/tui/src/config/index.tsx
 +++ b/packages/tui/src/config/index.tsx
-@@ -159,6 +159,9 @@ export const Info = Schema.Struct({
+@@ -169,6 +169,9 @@ export const Info = Schema.Struct({
          description: "Session sidebar visibility; 'auto' shows it when space permits",
        }),
        scrollbar: Schema.optional(Schema.Boolean).annotate({ description: "Show the session transcript scrollbar" }),
@@ -162,10 +162,10 @@ index 051592f353..2f4a55469d 100644
    const completed = (item: FormField) => {
      const value = store.answers[item.key]
 diff --git a/packages/tui/src/routes/session/index.tsx b/packages/tui/src/routes/session/index.tsx
-index f4c32d72ec..2d8f925630 100644
+index f175fcb8db..4f674c7ba0 100644
 --- a/packages/tui/src/routes/session/index.tsx
 +++ b/packages/tui/src/routes/session/index.tsx
-@@ -293,6 +293,7 @@ export function Session(props: {
+@@ -317,6 +317,7 @@ export function Session(props: {
    const dimensions = useTerminalDimensions()
    const thinkingMode = createMemo<ThinkingMode>(() => config.session?.thinking ?? "hide")
    const showScrollbar = createMemo(() => config.session?.scrollbar ?? false)
@@ -173,14 +173,14 @@ index f4c32d72ec..2d8f925630 100644
    const markdownMode = createMemo(() => config.session?.markdown ?? "rendered")
    const diffWrapMode = createMemo(() => config.diffs?.wrap ?? "word")
    const groupExploration = createMemo(() => config.session?.grouping !== "none")
-@@ -318,7 +319,17 @@ export function Session(props: {
-     enabled: () => props.sidebarVisible && dimensions().width - props.verticalTabsWidth <= 120 && !disabled(),
-     commands: [{ bind: "escape,ctrl+c", title: "Close sidebar", group: "Session", run: props.onToggleSidebar }],
+@@ -377,7 +378,17 @@ export function Session(props: {
    }))
--  const contentWidth = createMemo(() => (props.width ?? dimensions().width - props.verticalTabsWidth) - 4)
+   const paneWidth = createMemo(() => props.width ?? dimensions().width - props.verticalTabsWidth)
+   const paddingX = createMemo(() => (paneWidth() < 44 ? 1 : 2))
+-  const contentWidth = createMemo(() => paneWidth() - paddingX() * 2)
 +  const contentWidth = createMemo(() => {
 +    const cap = maxWidth()
-+    const available = (props.width ?? dimensions().width - props.verticalTabsWidth) - 4
++    const available = paneWidth() - paddingX() * 2
 +    return cap === undefined ? available : Math.min(cap, available)
 +  })
 +  const transcriptContent = createMemo<JSX.IntrinsicElements["scrollbox"]["contentOptions"]>(() => {
@@ -192,20 +192,27 @@ index f4c32d72ec..2d8f925630 100644
    const models = createMemo(() => data.location.model.list(location()) ?? [])
  
    const scrollAcceleration = createMemo(() => getScrollAcceleration(config))
-@@ -388,9 +399,10 @@ export function Session(props: {
+@@ -448,9 +459,17 @@ export function Session(props: {
  
    createEffect(
      on(
--      () => [dimensions().width, dimensions().height, props.verticalTabsWidth] as const,
+-      () => [dimensions().width, dimensions().height, props.verticalTabsWidth, embedded() ? props.width : undefined] as const,
 -      (_, previous) => {
-+      () => [dimensions().width, dimensions().height, props.verticalTabsWidth, maxWidth()] as const,
++      () =>
++        [
++          dimensions().width,
++          dimensions().height,
++          props.verticalTabsWidth,
++          embedded() ? props.width : undefined,
++          maxWidth(),
++        ] as const,
 +      (current, previous) => {
          if (!previous) return
-+        if (previous[3] !== current[3]) windowTranscript()
++        if (previous[4] !== current[4]) windowTranscript()
          clearMessageNavigation()
          if (scroll && !scroll.isDestroyed) updateAwayFromBottom()
        },
-@@ -444,6 +456,11 @@ export function Session(props: {
+@@ -511,6 +530,11 @@ export function Session(props: {
    let sent = false
    let restored = false
    let scroll: ScrollBoxRenderable
@@ -217,23 +224,23 @@ index f4c32d72ec..2d8f925630 100644
    createEffect(() => {
      if (restored || !synced() || !rowsSynced() || !scroll || scroll.isDestroyed) return
      restored = true
-@@ -1812,6 +1829,7 @@ export function Session(props: {
+@@ -1886,6 +1910,7 @@ export function Session(props: {
          get width() {
            return contentWidth()
          },
-+        breakpointWidth: () => (maxWidth() === undefined ? dimensions().width : contentWidth() + 4),
++        breakpointWidth: () => (maxWidth() === undefined ? dimensions().width : contentWidth() + paddingX() * 2),
          terminal: {
            get width() {
              return terminalWidth()
-@@ -1859,6 +1877,7 @@ export function Session(props: {
+@@ -1935,6 +1960,7 @@ export function Session(props: {
            paddingBottom={1}
-           paddingLeft={dimensions().width < 44 ? 1 : 2}
-           paddingRight={dimensions().width < 44 ? 1 : 2}
+           paddingLeft={paddingX()}
+           paddingRight={paddingX()}
 +          onMouseScroll={maxWidth() === undefined ? undefined : forwardMarginScroll}
          >
            <Show when={session()}>
-             <box flexGrow={1} minHeight={0} position="relative">
-@@ -1870,9 +1889,11 @@ export function Session(props: {
+             <Show when={mainSessionID()}>
+@@ -2094,9 +2120,11 @@ export function Session(props: {
                    scroll.content.on("resize", contentResized)
                  }}
                  viewportOptions={{
@@ -245,7 +252,7 @@ index f4c32d72ec..2d8f925630 100644
                    paddingLeft: 1,
                    visible: showScrollbar(),
                    trackOptions: {
-@@ -1883,7 +1904,7 @@ export function Session(props: {
+@@ -2107,7 +2135,7 @@ export function Session(props: {
                  stickyScroll={!navigationMessage() && !navigationSlack()}
                  stickyStart="bottom"
                  // Rows never grow or shrink, so a change to one row lays out only that row.
@@ -254,7 +261,7 @@ index f4c32d72ec..2d8f925630 100644
                  flexGrow={1}
                  scrollAcceleration={scrollAcceleration()}
                  onMouseScroll={(event) => {
-@@ -1914,7 +1935,15 @@ export function Session(props: {
+@@ -2138,7 +2166,15 @@ export function Session(props: {
                  </Show>
                </scrollbox>
              </box>
@@ -271,7 +278,7 @@ index f4c32d72ec..2d8f925630 100644
                <Show when={firstJump()}>
                  <text fg={theme.text.feedback.info.base}>Loading session history…</text>
                </Show>
-@@ -1934,7 +1963,7 @@ export function Session(props: {
+@@ -2158,7 +2194,7 @@ export function Session(props: {
                  </box>
                </Show>
              </box>
@@ -281,7 +288,7 @@ index f4c32d72ec..2d8f925630 100644
                  <QueuedPromptDock prompts={queuedPrompts()} onOpen={openQueuedPrompts} />
                </Show>
 diff --git a/packages/tui/src/routes/session/permission.tsx b/packages/tui/src/routes/session/permission.tsx
-index b02be521ae..03c6528350 100644
+index 52dbf82ca7..3bf6277865 100644
 --- a/packages/tui/src/routes/session/permission.tsx
 +++ b/packages/tui/src/routes/session/permission.tsx
 @@ -1,5 +1,5 @@
@@ -320,7 +327,7 @@ index b02be521ae..03c6528350 100644
    })
  
    const ft = createMemo(() => filetype(filepath()))
-@@ -166,9 +169,9 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
+@@ -171,9 +174,9 @@ export function PermissionPrompt(props: {
              },
              pathFormatter.format,
            )
@@ -332,9 +339,9 @@ index b02be521ae..03c6528350 100644
              ) : props.request.action === "external_directory" ? (
                <Show when={current.lines.length > 0}>
                  <box paddingLeft={1} gap={1}>
-@@ -221,8 +224,8 @@ export function PermissionPrompt(props: { request: PermissionRequest; directory?
-               semanticLabel={permissionSemanticLabel(props.request.action, current.title)}
+@@ -239,8 +242,8 @@ export function PermissionPrompt(props: {
                instance={props.request.id}
+               width={props.width}
                header={header()}
 -              body={(option) => (
 -                <Show when={option === "always"} fallback={presentationBody()}>
@@ -343,8 +350,8 @@ index b02be521ae..03c6528350 100644
                    <box paddingLeft={1} gap={1}>
                      <For each={permissionAlwaysLines(props.request)}>
                        {(line, index) => <text fg={index() === 0 ? theme.text.muted : theme.text.base}>{line}</text>}
-@@ -413,7 +416,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
-   group?: string
+@@ -432,7 +435,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
+   width?: number
    choicesLabel?: string
    header?: JSX.Element
 -  body: JSX.Element | ((option: keyof T) => JSX.Element)
@@ -352,7 +359,7 @@ index b02be521ae..03c6528350 100644
    options: T
    escapeKey?: keyof T
    fullscreen?: boolean
-@@ -537,7 +540,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
+@@ -556,7 +559,7 @@ export function SessionQuestion<const T extends Record<string, string>>(props: {
              {props.header}
            </box>
          </Show>
@@ -362,7 +369,7 @@ index b02be521ae..03c6528350 100644
        <box
          flexDirection={narrow() ? "column" : "row"}
 diff --git a/packages/tui/src/routes/session/render-context.tsx b/packages/tui/src/routes/session/render-context.tsx
-index 900c9dbf2f..e1180ae0f8 100644
+index 2ace8e35a4..875c539132 100644
 --- a/packages/tui/src/routes/session/render-context.tsx
 +++ b/packages/tui/src/routes/session/render-context.tsx
 @@ -12,8 +12,10 @@ import type { GroupKind } from "./grouping/session"
@@ -378,10 +385,10 @@ index 900c9dbf2f..e1180ae0f8 100644
    terminal: { width: number; height: number }
    sessionID: string
 diff --git a/packages/tui/test/config-v2.test.tsx b/packages/tui/test/config-v2.test.tsx
-index a6c5830764..d892b14133 100644
+index ea3ed1c182..f20d7f7b35 100644
 --- a/packages/tui/test/config-v2.test.tsx
 +++ b/packages/tui/test/config-v2.test.tsx
-@@ -6,9 +6,60 @@ import { resolve, ConfigProvider, Info, useConfig, type Interface } from "../src
+@@ -6,9 +6,60 @@ import { copyMode, resolve, ConfigProvider, Info, useConfig, type Interface } fr
  import { settings } from "../src/component/dialog-config"
  import { TuiKeybind } from "../src/config/keybind"
  import { CommandMap, Definitions } from "../src/config/v1/keybind"

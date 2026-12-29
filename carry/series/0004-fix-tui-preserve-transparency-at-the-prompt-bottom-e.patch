@@ -1,17 +1,17 @@
-From 17cd11bebaf58eea9b6015e2d67a72a6ae120e80 Mon Sep 17 00:00:00 2001
+From a2dbd5519f7203eb8a069de0af643ba945b7d722 Mon Sep 17 00:00:00 2001
 From: cwahn <80148667+cwahn@users.noreply.github.com>
 Date: Thu, 17 Dec 2026 20:05:15 +0900
-Subject: [PATCH 4/5] fix(tui): preserve transparency at the prompt bottom edge
+Subject: [PATCH 4/7] fix(tui): preserve transparency at the prompt bottom edge
 
 ---
  packages/tui/src/component/prompt/index.tsx | 20 +++-----------------
  1 file changed, 3 insertions(+), 17 deletions(-)
 
 diff --git a/packages/tui/src/component/prompt/index.tsx b/packages/tui/src/component/prompt/index.tsx
-index c88800ce1d..c436fcfd89 100644
+index 73e3f37ffd..c1d7417e6c 100644
 --- a/packages/tui/src/component/prompt/index.tsx
 +++ b/packages/tui/src/component/prompt/index.tsx
-@@ -2088,25 +2088,11 @@ export function Prompt(props: PromptProps) {
+@@ -2114,25 +2114,11 @@ export function Prompt(props: PromptProps) {
            borderColor={borderHighlight()}
            customBorderChars={{
              ...EmptyBorder,
