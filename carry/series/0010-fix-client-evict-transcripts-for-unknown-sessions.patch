@@ -1,0 +1,552 @@
+From f919d5d30bf7b48b74212597da67a60bc890f2b0 Mon Sep 17 00:00:00 2001
+From: cwahn <80148667+cwahn@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 13:39:48 +0900
+Subject: [PATCH 10/10] fix(client): evict transcripts for unknown sessions
+
+Sweep event-only transcripts that have no session metadata or reader. Keep optimistic inputs, in-flight family discovery, and attention state, and reload history when the session is opened.
+---
+ packages/client/src/solid/data.ts             |  85 +++--
+ packages/client/src/solid/retention.ts        |   3 +-
+ .../context/unknown-session-retention.test.ts | 316 ++++++++++++++++++
+ 3 files changed, 384 insertions(+), 20 deletions(-)
+ create mode 100644 packages/tui/test/context/unknown-session-retention.test.ts
+
+diff --git a/packages/client/src/solid/data.ts b/packages/client/src/solid/data.ts
+index 4d44e03c86..eb19687de9 100644
+--- a/packages/client/src/solid/data.ts
++++ b/packages/client/src/solid/data.ts
+@@ -495,7 +495,7 @@ export function createData(config: CreateDataInput) {
+   // Sessions whose transcript starts at a known place in the server's: a page read, or the session's creation.
+   // Only these keep their older pages when the newest page is read again. A transcript that events alone built
+   // has no cursor to the messages before it.
+-  const anchored = new Set<string>()
++  const anchored = new Map<string, "created" | "read">()
+   // Inputs by session that an inbox read stopped listing: delivered or cancelled while the event was missed. Their
+   // rows stay where they were admitted until a transcript read places or drops them.
+   const stranded = new Map<string, Set<string>>()
+@@ -694,19 +694,24 @@ export function createData(config: CreateDataInput) {
+   // Text and reasoning parts whose start this client saw. A part already open when its message was
+   // read comes back empty and missed its earlier deltas, so it waits for its ended event's full text.
+   // A part that arrives with text already has its prefix, so later deltas still extend it.
+-  const streaming = new Map<string, "live" | "reloaded">()
++  // Eviction must also clear streams whose rows were removed by a revert.
++  const streaming = new Map<string, Map<string, "live" | "reloaded">>()
+   const streamKey = (kind: string, data: { assistantMessageID: string; ordinal: number }) =>
+     `${data.assistantMessageID}:${kind}:${data.ordinal}`
+   const clearStreaming = (sessionID: string, keep?: (id: string, key: string) => boolean | undefined) => {
+-    const ids = messageIndex.get(sessionID)
+-    if (!ids) return
+-    for (const key of streaming.keys()) {
++    if (!keep) {
++      streaming.delete(sessionID)
++      return
++    }
++    const streams = streaming.get(sessionID)
++    if (!streams) return
++    for (const key of streams.keys()) {
+       const id = key.slice(0, key.indexOf(":"))
+-      if (!ids.has(id)) continue
+-      const state = keep?.(id, key)
+-      if (state === undefined) streaming.delete(key)
+-      if (state === false) streaming.set(key, "reloaded")
++      const state = keep(id, key)
++      if (state === undefined) streams.delete(key)
++      if (state === false) streams.set(key, "reloaded")
+     }
++    if (!streams.size) streaming.delete(sessionID)
+   }
+   const message = {
+     changed(sessionID: string, id: string) {
+@@ -857,8 +862,23 @@ export function createData(config: CreateDataInput) {
+     )
+   }
+ 
++  // Repair reads should not turn an event-only transcript into an explicitly loaded one.
++  function retainedTranscript(sessionID: string) {
++    return (
++      store.session.info[sessionID] !== undefined ||
++      anchored.get(sessionID) === "read" ||
++      sync.pending(`session.message:${sessionID}`) ||
++      sessionOutbox.has(sessionID) ||
++      compacting.has(sessionID) ||
++      store.session.pending[sessionID]?.some((item) => outbox.has(item.id))
++    )
++  }
++
+   function syncMessages(sessionID: string, read: (live: MessageRead) => Promise<void>) {
+-    return sync.run(`session.message:${sessionID}`, async () => {
++    const key = `session.message:${sessionID}`
++    // A caller can adopt a transcript built since creation without making a request.
++    if (anchored.get(sessionID) === "created" && sync.has(key) && !sync.pending(key)) anchored.set(sessionID, "read")
++    return sync.run(key, async () => {
+       const live: MessageRead = { rows: new Map(), parts: new Map() }
+       messageReads.set(sessionID, live)
+       try {
+@@ -901,6 +921,24 @@ export function createData(config: CreateDataInput) {
+     )
+   }
+ 
++  function evictUntrackedTranscripts(shown: ReadonlySet<string>) {
++    // Children whose metadata was not published yet cannot be linked to a shown family.
++    for (const id of shown) if (sync.pending(`session.family:${id}`)) return
++    const candidates = new Set([
++      ...messageIndex.keys(),
++      ...anchored.keys(),
++      ...streaming.keys(),
++      ...compactionSeq.keys(),
++      ...stranded.keys(),
++      ...Object.keys(store.session.pending),
++    ])
++    for (const id of candidates) {
++      if (shown.has(id) || retainedTranscript(id)) continue
++      if (sync.pending(`session:${id}`) || sync.pending(`session.pending:${id}`)) continue
++      evictSession(id)
++    }
++  }
++
+   let deletionEpoch = 0
+   const deletedAt = new Map<string, number>()
+ 
+@@ -1063,7 +1101,7 @@ export function createData(config: CreateDataInput) {
+         // hydration can load pending and projected messages atomically.
+         sync.complete(`session.pending:${event.data.sessionID}`)
+         sync.complete(`session.message:${event.data.sessionID}`)
+-        anchored.add(event.data.sessionID)
++        if (!anchored.has(event.data.sessionID)) anchored.set(event.data.sessionID, "created")
+         return
+       case "session.deleted":
+         markDeleted(event.data.sessionID)
+@@ -1384,10 +1422,12 @@ export function createData(config: CreateDataInput) {
+               : assistant.content.filter((part) => part.type === "reasoning")
+           const key = streamKey(kind, event.data)
+           const changes = messageReads.get(event.data.sessionID)?.parts
++          const streams = streaming.get(event.data.sessionID)
+           if (event.type === "session.text.started" || event.type === "session.reasoning.started") {
+             if (event.data.ordinal < parts.length) return
+             if (event.data.ordinal > parts.length) return message.missed(event.data.sessionID)
+-            streaming.set(key, "live")
++            if (streams) streams.set(key, "live")
++            else streaming.set(event.data.sessionID, new Map([[key, "live"]]))
+             changes?.set(key, "updated")
+             assistant.content.push(
+               event.type === "session.text.started"
+@@ -1400,13 +1440,14 @@ export function createData(config: CreateDataInput) {
+           if (part?.type === "reasoning" && part.time?.completed !== undefined) return
+           if (event.type === "session.text.delta" || event.type === "session.reasoning.delta") {
+             if (!part || assistant.time.completed !== undefined || event.data.ordinal !== parts.length - 1) return
+-            if (streaming.get(key) !== "live" && part.text === "") return
++            if (streams?.get(key) !== "live" && part.text === "") return
+             part.text += event.data.delta
+             changes?.set(key, "updated")
+             return
+           }
+-          const reloaded = streaming.get(key) === "reloaded"
+-          streaming.delete(key)
++          const reloaded = streams?.get(key) === "reloaded"
++          streams?.delete(key)
++          if (streams?.size === 0) streaming.delete(event.data.sessionID)
+           if (!part) {
+             // A reload can replace a stream we saw start with just its empty placeholder.
+             const last = parts.at(-1)
+@@ -1543,6 +1584,7 @@ export function createData(config: CreateDataInput) {
+           time: { created: event.created },
+         })
+         if (
++          retainedTranscript(event.data.sessionID) &&
+           store.session.message[event.data.sessionID]?.some(
+             (item) =>
+               item.type === "assistant" &&
+@@ -1603,6 +1645,7 @@ export function createData(config: CreateDataInput) {
+         }
+         // The boundary is older than the loaded history, so all of it was reverted: keep only inputs and read again.
+         if (!store.session.message[event.data.sessionID]?.length) return
++        const reload = retainedTranscript(event.data.sessionID)
+         anchored.delete(event.data.sessionID)
+         message.update(event.data.sessionID, (draft, index) => {
+           const inputs = new Set(result.session.input.list(event.data.sessionID))
+@@ -1611,8 +1654,10 @@ export function createData(config: CreateDataInput) {
+           index.clear()
+           remaining.forEach((item, position) => index.set(item.id, position))
+         })
+-        sync.invalidate(`session.message:${event.data.sessionID}`)
+-        refresh(() => result.session.message.sync(event.data.sessionID))
++        if (reload) {
++          sync.invalidate(`session.message:${event.data.sessionID}`)
++          refresh(() => result.session.message.sync(event.data.sessionID))
++        }
+         return
+       case "session.compaction.delta":
+         if (!store.session.message[event.data.sessionID]) return
+@@ -2140,7 +2185,7 @@ export function createData(config: CreateDataInput) {
+           sync.complete(`session.family:${id}`)
+           sync.complete(`session.pending:${id}`)
+           sync.complete(`session.message:${id}`)
+-          anchored.add(id)
++          if (!anchored.has(id)) anchored.set(id, "created")
+         }
+         // Wrapped so even a synchronous client failure reaches the rollback.
+         const request = Promise.resolve()
+@@ -2466,7 +2511,7 @@ export function createData(config: CreateDataInput) {
+                 outbox.delete(id)
+                 removePending(sessionID, id)
+               })
+-              anchored.add(sessionID)
++              anchored.set(sessionID, "read")
+               stranded.delete(sessionID)
+               // Reloaded streams wait for full values. Streams updated during the read retain their prefixes.
+               const next = new Map(messages.map((message, index) => [message.id, index]))
+@@ -2562,6 +2607,8 @@ export function createData(config: CreateDataInput) {
+         },
+         /** Drop one session's loaded transcript, keeping its metadata; the next sync reloads its newest page. */
+         evict: evictSession,
++        /** Drop transcripts built only by background events for sessions outside the window's known sessions. */
++        evictUntracked: evictUntrackedTranscripts,
+       },
+       permission: {
+         list(sessionID: string) {
+diff --git a/packages/client/src/solid/retention.ts b/packages/client/src/solid/retention.ts
+index a7ec8e25c0..72ffd3c75b 100644
+--- a/packages/client/src/solid/retention.ts
++++ b/packages/client/src/solid/retention.ts
+@@ -5,7 +5,7 @@ const IDLE_TRANSCRIPT_MS = 5 * 60_000
+ 
+ export function createSessionRetention(input: {
+   session: Pick<Data["session"], "list" | "root" | "evict" | "get" | "status" | "pending" | "permission" | "form"> & {
+-    message: Pick<Data["session"]["message"], "list" | "evict">
++    message: Pick<Data["session"]["message"], "list" | "evict" | "evictUntracked">
+   }
+   current: Accessor<string | undefined>
+   keep: Accessor<readonly string[]>
+@@ -21,6 +21,7 @@ export function createSessionRetention(input: {
+       for (let walk = id; walk !== undefined && !shown.has(walk); walk = session.get(walk)?.parentID) shown.add(walk)
+     const cutoff = Date.now() - IDLE_TRANSCRIPT_MS
+     batch(() => {
++      session.message.evictUntracked(shown)
+       for (const info of session.list()) {
+         if (!info.parentID || shown.has(info.id) || info.time.idle === undefined || info.time.idle > cutoff) continue
+         if (!session.message.list(info.id).length || session.status(info.id) === "running") continue
+diff --git a/packages/tui/test/context/unknown-session-retention.test.ts b/packages/tui/test/context/unknown-session-retention.test.ts
+new file mode 100644
+index 0000000000..6b43ae5fc3
+--- /dev/null
++++ b/packages/tui/test/context/unknown-session-retention.test.ts
+@@ -0,0 +1,316 @@
++import { expect, jest, test } from "bun:test"
++import type { OpenCodeEvent, SessionInfo, SessionMessageInfo } from "@opencode/client"
++import { createData, createSessionRetention, type CreateDataInput } from "@opencode/client/solid"
++import { createRoot, createSignal } from "solid-js"
++import { unwrap } from "solid-js/store"
++import { createApi, createFetch, directory, json, type FetchHandler } from "../fixture/tui-client"
++
++const id = "ses_unseen"
++const model = { providerID: "test", id: "test" }
++const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
++const info = (id: string, parentID?: string): SessionInfo => ({
++  id,
++  parentID,
++  projectID: "project",
++  location: { directory },
++  cost: 0,
++  tokens,
++  time: { created: 0, updated: 0 },
++})
++const prompt = { id: "msg_prompt", type: "user", text: "Question", time: { created: 3 } } satisfies SessionMessageInfo
++const assistant = {
++  id: "msg_answer",
++  type: "assistant",
++  agent: "build",
++  model,
++  content: [{ type: "text", text: "Answer" }],
++  time: { created: 4, completed: 8 },
++  finish: "stop",
++  cost: 0,
++  tokens,
++} satisfies SessionMessageInfo
++const idle = { id: "msg_9", type: "idle", outcome: "succeeded", time: { created: 9 } } satisfies SessionMessageInfo
++const page = (messages: SessionMessageInfo[]) => json({ data: messages.toReversed(), cursor: {} })
++
++function fixture(read?: FetchHandler) {
++  jest.useFakeTimers()
++  const listeners = new Set<Parameters<CreateDataInput["event"]["listen"]>[0]>()
++  const emit = (event: OpenCodeEvent) => listeners.forEach((listener) => listener({ name: event.type, details: event }))
++  let seq = 0
++  const send = <T extends OpenCodeEvent["type"]>(type: T, data: Extract<OpenCodeEvent, { type: T }>["data"]) => {
++    seq++
++    emit({
++      id: `evt_${seq}`,
++      type,
++      created: seq,
++      location: { directory },
++      data,
++      ...(type.startsWith("session.") && !type.endsWith(".delta")
++        ? { durable: { aggregateID: id, seq, version: 1 } }
++        : {}),
++    } as OpenCodeEvent)
++  }
++  return createRoot((dispose) => {
++    const errors: unknown[] = []
++    const api = createApi(createFetch(read).fetch)
++    const [status, setConnection] = createSignal<"connected" | "reconnecting">("connected")
++    const data = createData({
++      api: () => api,
++      directory,
++      connection: { status },
++      event: {
++        on: () => () => {},
++        listen(handler) {
++          listeners.add(handler)
++          return () => listeners.delete(handler)
++        },
++      },
++      onError: (error) => errors.push(error),
++    })
++    const [current, setCurrent] = createSignal<string>()
++    createSessionRetention({ session: data.session, current, keep: () => [], limit: 3 })
++    return {
++      session: data.session,
++      errors,
++      emit,
++      send,
++      setConnection,
++      setCurrent,
++      sweep: () => jest.advanceTimersToNextTimer(),
++      start() {
++        send("session.execution.started", { sessionID: id })
++        send("session.inbox.enqueued", {
++          sessionID: id,
++          inboxID: prompt.id,
++          item: { type: "user", delivery: "steer", payload: { text: prompt.text } },
++        })
++        send("session.inbox.delivered", { sessionID: id, inboxID: prompt.id })
++        send("session.step.started", {
++          sessionID: id,
++          assistantMessageID: assistant.id,
++          started: 4,
++          agent: "build",
++          model,
++        })
++        send("session.text.started", { sessionID: id, assistantMessageID: assistant.id, ordinal: 0 })
++        send("session.text.delta", { sessionID: id, assistantMessageID: assistant.id, ordinal: 0, delta: "An" })
++      },
++      finish() {
++        send("session.text.ended", { sessionID: id, assistantMessageID: assistant.id, ordinal: 0, text: "Answer" })
++        send("session.step.ended", { sessionID: id, assistantMessageID: assistant.id, finish: "stop", cost: 0, tokens })
++        send("session.execution.succeeded", { sessionID: id })
++      },
++      [Symbol.dispose]() {
++        dispose()
++        jest.useRealTimers()
++      },
++    }
++  })
++}
++
++test("an unseen session's completed turn leaves no transcript after retention sweeps", () => {
++  using scope = fixture()
++  const session = scope.session
++  scope.start()
++  scope.finish()
++  const compaction: OpenCodeEvent = {
++    id: "evt_compaction",
++    created: 10,
++    type: "session.compaction.ended",
++    durable: { aggregateID: id, seq: 10, version: 1 },
++    data: { sessionID: id, reason: "manual", text: "Summary" },
++  }
++  scope.emit(compaction)
++  scope.sweep()
++
++  expect(session.get(id)).toBeUndefined()
++  expect(session.message.list(id)).toEqual([])
++  expect(session.message.get(id, assistant.id)).toBeUndefined()
++  expect(session.message.more(id)).toBe(false)
++  expect(session.message.loading(id)).toBe(false)
++  expect(session.pending.list(id)).toEqual([])
++  scope.setCurrent(id)
++  session.remember(info(id))
++  scope.emit(compaction)
++  expect(unwrap(session.message.list(id))).toMatchObject([{ id: "msg_compaction", type: "compaction" }])
++})
++
++test.each(["after completion", "mid-turn"])(
++  "opening an unseen transcript %s restores exactly one complete turn",
++  async (when) => {
++    const first = Promise.withResolvers<Response>()
++    let reads = 0
++    using scope = fixture((url) => {
++      if (!url.pathname.endsWith("/message")) return
++      if (++reads === 1 && when === "mid-turn") return first.promise
++      return page([prompt, assistant, idle])
++    })
++    const message = scope.session.message
++    scope.start()
++    if (when === "after completion") scope.finish()
++    scope.sweep()
++    expect(message.list(id)).toEqual([])
++    scope.setCurrent(id)
++    const reading = message.sync(id)
++    try {
++      if (when === "mid-turn") {
++        scope.finish()
++        scope.sweep()
++      }
++    } finally {
++      first.resolve(
++        page([
++          prompt,
++          {
++            id: assistant.id,
++            type: "assistant",
++            agent: assistant.agent,
++            model,
++            time: { created: 4 },
++            content: [{ type: "text", text: "An" }],
++          },
++        ]),
++      )
++    }
++    await reading
++    await message.sync(id)
++    expect(reads).toBe(when === "mid-turn" ? 2 : 1)
++    expect(unwrap(message.list(id))).toEqual([prompt, assistant, idle])
++  },
++)
++
++test("an optimistic prompt in an unloaded session appears before the POST settles and survives a sweep", async () => {
++  const response = Promise.withResolvers<Response>()
++  using scope = fixture((url) => (url.pathname.endsWith("/prompt") ? response.promise : undefined))
++  const session = scope.session
++  const request = session.prompt({ sessionID: id, id: prompt.id, text: prompt.text })
++  try {
++    expect(session.get(id)).toBeUndefined()
++    expect(unwrap(session.message.list(id))).toMatchObject([{ id: prompt.id, text: prompt.text }])
++    scope.sweep()
++    expect(unwrap(session.message.list(id))).toMatchObject([{ id: prompt.id, text: prompt.text }])
++  } finally {
++    response.resolve(json({ data: { id: prompt.id } }))
++    await request
++  }
++})
++
++test("reconnecting during an unseen session's turn retains its running status but not its transcript", async () => {
++  using scope = fixture((url) => {
++    if (url.pathname === "/api/session/active") return json({ data: { [id]: { type: "running" } } })
++    if (url.pathname === `/api/session/${id}`) return new Response("Unavailable", { status: 503 })
++  })
++  scope.start()
++  scope.setConnection("reconnecting")
++  scope.setConnection("connected")
++  scope.send("server.connected", {})
++  // The active snapshot and its metadata request settle through promise callbacks.
++  await new Promise<void>((resolve) => setImmediate(resolve))
++  scope.sweep()
++  expect(scope.errors).toHaveLength(1)
++  expect(scope.session.get(id)).toBeUndefined()
++  expect(scope.session.status(id)).toBe("running")
++  expect(scope.session.message.list(id)).toEqual([])
++})
++
++test.each(["adopted", "unclaimed"] as const)(
++  "retention of a transcript built since creation, when %s",
++  async (kind) => {
++    let reads = 0
++    using scope = fixture((url) => {
++      if (url.pathname.endsWith("/message")) {
++        reads++
++        return page([{ id: "msg_2", type: "synthetic", text: "Note", time: { created: 2 } }])
++      }
++      if (url.pathname === `/api/session/${id}`) return new Response("Unavailable", { status: 503 })
++    })
++    const message = scope.session.message
++    scope.send("session.created", {
++      sessionID: id,
++      projectID: "project",
++      location: { directory },
++      slug: "unseen",
++      version: "2",
++    })
++    scope.send("session.synthetic", { sessionID: id, text: "Note" })
++    await new Promise<void>((resolve) => setImmediate(resolve))
++    expect(scope.errors).toHaveLength(1)
++    expect(scope.session.get(id)).toBeUndefined()
++    if (kind === "adopted") await message.sync(id)
++    scope.sweep()
++    expect(reads).toBe(0)
++    expect(message.list(id).map((row) => row.id)).toEqual(kind === "adopted" ? ["msg_2"] : [])
++    await message.sync(id)
++    expect(reads).toBe(kind === "unclaimed" ? 1 : 0)
++    expect(message.list(id).map((row) => row.id)).toEqual(["msg_2"])
++  },
++)
++
++test("unseen-session status, permissions and questions survive transcript eviction", () => {
++  using scope = fixture()
++  scope.start()
++  const permission = { id: "per_unseen", sessionID: id, action: "shell", resources: ["echo hello"] }
++  const form = { id: "frm_unseen", sessionID: id, title: "Question", fields: [{ type: "string" as const, key: "a" }] }
++  scope.send("permission.asked", permission)
++  scope.send("form.created", { form })
++  scope.sweep()
++  expect(scope.session.get(id)).toBeUndefined()
++  expect(scope.session.status(id)).toBe("running")
++  expect(scope.session.permission.list(id)).toEqual([permission])
++  expect(scope.session.form.list(id)).toEqual([form])
++  expect(scope.session.message.list(id)).toEqual([])
++  expect(scope.session.pending.list(id)).toEqual([])
++})
++
++test.each(["unfinished tool", "older revert"])(
++  "an unseen transcript does not start a repair read for %s",
++  async (reason) => {
++    let reads = 0
++    using scope = fixture((url) => {
++      if (!url.pathname.endsWith("/message")) return
++      reads++
++      return page([])
++    })
++    scope.start()
++    if (reason === "unfinished tool") {
++      scope.send("session.tool.input.started", {
++        sessionID: id,
++        assistantMessageID: assistant.id,
++        id: "tool_unfinished",
++        name: "shell",
++      })
++      scope.finish()
++    } else {
++      scope.send("session.revert.committed", { sessionID: id, to: "msg_older" })
++    }
++    await new Promise<void>((resolve) => setImmediate(resolve))
++    scope.sweep()
++    expect(reads).toBe(0)
++    expect(scope.session.message.list(id)).toEqual([])
++  },
++)
++
++test("a child keeps its events while the open parent's family metadata is loading", async () => {
++  const children = Promise.withResolvers<Response>()
++  const parent = info("ses_parent")
++  using scope = fixture((url) => {
++    if (url.pathname === `/api/session/${parent.id}`) return json({ data: parent })
++    if (url.pathname === "/api/session") return children.promise
++  })
++  scope.setCurrent(parent.id)
++  scope.session.remember(parent)
++  const reading = scope.session.sync(parent.id, { children: true })
++  try {
++    scope.start()
++    scope.finish()
++    scope.sweep()
++    expect(scope.session.get(id)).toBeUndefined()
++    expect(scope.session.message.list(id).map((row) => row.id)).toEqual([prompt.id, assistant.id, idle.id])
++  } finally {
++    children.resolve(json({ data: [info(id, parent.id)], cursor: {} }))
++    await reading
++  }
++  scope.sweep()
++  expect(scope.session.family(parent.id)).toContain(id)
++  expect(scope.session.message.list(id).map((row) => row.id)).toEqual([prompt.id, assistant.id, idle.id])
++})
+-- 
+2.50.1 (Apple Git-155)
+

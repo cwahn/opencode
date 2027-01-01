@@ -11,6 +11,9 @@ Unofficial macOS (arm64) build of [OpenCode](https://github.com/anomalyco/openco
 - **Dialog backdrop on transparent themes**: dims the content behind a dialog instead of painting an opaque scrim, so terminal transparency shows through.
 - **Patient service health check**: a client waits 20 s per probe, not 2 s, before it replaces an unresponsive background service, so an overloaded machine doesn't cut off running sessions.
 - **Plugin link handlers**: TUI plugins can claim non-HTTP(S) links clicked in the transcript; HTTP(S) links still open in the browser as before.
+- **Server memory**: the project lookup cache no longer keeps whole model requests outside Git repositories ([anomalyco/opencode#77528](https://github.com/anomalyco/opencode/pull/77528)).
+- **Subagent transcripts**: a window drops a subagent's transcript after five idle minutes and reloads it when opened ([anomalyco/opencode#77213](https://github.com/anomalyco/opencode/pull/77213), merged after v2.7.0).
+- **Transcripts of unopened sessions**: a window drops what background events built for sessions it never opened, and loads the full history when you open one.
 
 ## How it works
 

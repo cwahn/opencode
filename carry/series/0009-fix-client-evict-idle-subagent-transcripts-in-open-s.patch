@@ -1,0 +1,175 @@
+From 8f8199d97bbd0391c74ecc9eb6558207484c86bf Mon Sep 17 00:00:00 2001
+From: Adam <2363879+adamdotdevin@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:06:10 -0600
+Subject: [PATCH 9/9] fix(client): evict idle subagent transcripts in open
+ session families (#77213)
+
+---
+ packages/client/src/solid/data.ts             |  2 +
+ packages/client/src/solid/retention.ts        | 32 +++++++--
+ .../test/context/session-retention.test.ts    | 66 ++++++++++++++++++-
+ 3 files changed, 93 insertions(+), 7 deletions(-)
+
+diff --git a/packages/client/src/solid/data.ts b/packages/client/src/solid/data.ts
+index d6dac8af42..4d44e03c86 100644
+--- a/packages/client/src/solid/data.ts
++++ b/packages/client/src/solid/data.ts
+@@ -2560,6 +2560,8 @@ export function createData(config: CreateDataInput) {
+         invalidate(sessionID: string) {
+           sync.invalidate(`session.message:${sessionID}`)
+         },
++        /** Drop one session's loaded transcript, keeping its metadata; the next sync reloads its newest page. */
++        evict: evictSession,
+       },
+       permission: {
+         list(sessionID: string) {
+diff --git a/packages/client/src/solid/retention.ts b/packages/client/src/solid/retention.ts
+index 03ddcb9f8e..a7ec8e25c0 100644
+--- a/packages/client/src/solid/retention.ts
++++ b/packages/client/src/solid/retention.ts
+@@ -1,14 +1,38 @@
+-import { createEffect, untrack, type Accessor } from "solid-js"
++import { batch, createEffect, onCleanup, untrack, type Accessor } from "solid-js"
+ import type { Data } from "./data"
+ 
++const IDLE_TRANSCRIPT_MS = 5 * 60_000
++
+ export function createSessionRetention(input: {
+-  session: Pick<Data["session"], "list" | "root" | "evict"> & {
+-    message?: Pick<Data["session"]["message"], "list">
++  session: Pick<Data["session"], "list" | "root" | "evict" | "get" | "status" | "pending" | "permission" | "form"> & {
++    message: Pick<Data["session"]["message"], "list" | "evict">
+   }
+   current: Accessor<string | undefined>
+   keep: Accessor<readonly string[]>
+   limit: number
+ }) {
++  // A long-lived family gains a transcript per subagent. Drop the transcripts of subagents idle past the window,
++  // keeping their metadata, unless one is viewed, an ancestor of a viewed or kept session, kept, or still working or
++  // waiting. Opening one reloads its newest page.
++  const sweep = () => {
++    const session = input.session
++    const shown = new Set<string>()
++    for (const id of [input.current(), ...input.keep()])
++      for (let walk = id; walk !== undefined && !shown.has(walk); walk = session.get(walk)?.parentID) shown.add(walk)
++    const cutoff = Date.now() - IDLE_TRANSCRIPT_MS
++    batch(() => {
++      for (const info of session.list()) {
++        if (!info.parentID || shown.has(info.id) || info.time.idle === undefined || info.time.idle > cutoff) continue
++        if (!session.message.list(info.id).length || session.status(info.id) === "running") continue
++        if (session.pending.list(info.id).length || session.permission.list(info.id)?.length) continue
++        if (session.form.list(info.id)?.length) continue
++        session.message.evict(info.id)
++      }
++    })
++  }
++  const timer = setInterval(sweep, IDLE_TRANSCRIPT_MS / 2)
++  onCleanup(() => clearInterval(timer))
++
+   let previous: string | undefined
+   let recent: string[] = []
+   let evicted = new Map<string, string>()
+@@ -29,7 +53,7 @@ export function createSessionRetention(input: {
+     if (current !== undefined) retained.add(current)
+     recent = recent.filter((id) => retained.has(id))
+ 
+-    const count = (id: string) => untrack(() => input.session.message?.list(id).length ?? 0)
++    const count = (id: string) => untrack(() => input.session.message.list(id).length)
+     const excluded = new Map(
+       input.session.list().flatMap((session) => {
+         const root = input.session.root(session.id)
+diff --git a/packages/tui/test/context/session-retention.test.ts b/packages/tui/test/context/session-retention.test.ts
+index a3d8a12bb2..4a5f979363 100644
+--- a/packages/tui/test/context/session-retention.test.ts
++++ b/packages/tui/test/context/session-retention.test.ts
+@@ -1,4 +1,4 @@
+-import { expect, test } from "bun:test"
++import { expect, jest, test } from "bun:test"
+ import type { OpenCodeEvent } from "@opencode/client"
+ import { createData, createSessionRetention } from "@opencode/client/solid"
+ import { createGlobalEmitter } from "@solid-primitives/event-bus"
+@@ -44,7 +44,7 @@ function setup(options: { keep?: string[]; current?: string; limit?: number } =
+       evictions,
+       setCurrent,
+       setKeep,
+-      remember(id: string, parentID?: string, updated = 0) {
++      remember(id: string, parentID?: string, updated = 0, idle?: number) {
+         data.session.remember({
+           id,
+           parentID,
+@@ -52,7 +52,7 @@ function setup(options: { keep?: string[]; current?: string; limit?: number } =
+           location: { directory },
+           cost: 0,
+           tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+-          time: { created: 0, updated },
++          time: { created: 0, updated, idle },
+         })
+       },
+       async view(id: string) {
+@@ -232,3 +232,63 @@ test("re-evicts an already excluded family when background turn events repopulat
+     scope.dispose()
+   }
+ })
++
++// The sweep runs every half window and drops transcripts idle for a whole one.
++const IDLE = 5 * 60_000
++
++test("a retained family drops idle subagent transcripts, keeps their metadata and reloads one when opened", async () => {
++  jest.useFakeTimers()
++  const scope = setup({ current: "viewed", keep: ["held"] })
++  try {
++    const parents = { between: "root", viewed: "between", done: "root", running: "root", asking: "root", held: "root" }
++    scope.remember("root", undefined, 0, 0)
++    for (const [id, parent] of Object.entries(parents)) scope.remember(id, parent, 0, 0)
++    scope.remember("fresh", "root")
++    for (const id of ["root", "fresh", ...Object.keys(parents)]) await scope.data.session.message.sync(id)
++    scope.data.session.setStatus("running", "running")
++    scope.events.emit("permission.asked", {
++      id: "evt_permission",
++      created: 1,
++      type: "permission.asked",
++      data: { id: "per_asking", sessionID: "asking", action: "shell", resources: ["bun test"] },
++    })
++    jest.advanceTimersByTime(IDLE / 2)
++
++    expect(
++      ["root", "between", "viewed", "fresh", "running", "asking", "held"].filter((id) => !scope.cached(id)),
++    ).toEqual([])
++    expect(scope.cached("done")).toBe(false)
++    expect(scope.data.session.get("done")?.parentID).toBe("root")
++    expect(scope.data.session.family("root")).toContain("done")
++
++    await scope.view("done")
++    expect(scope.cached("done")).toBe(true)
++    scope.data.session.setStatus("running", "idle")
++    jest.advanceTimersByTime(IDLE / 2)
++    // `viewed` and `between` are no longer on screen; `done` now is.
++    expect(["done", "asking", "held"].every(scope.cached)).toBe(true)
++    expect(["viewed", "between", "running"].some(scope.cached)).toBe(false)
++  } finally {
++    scope.dispose()
++    jest.useRealTimers()
++  }
++})
++
++test("a subagent's transcript stays loaded until its idle window passes", async () => {
++  jest.useFakeTimers()
++  const scope = setup({ current: "root" })
++  try {
++    scope.remember("root")
++    scope.remember("old", "root", 0, 0)
++    scope.remember("recent", "root", 0, Date.now())
++    for (const id of ["old", "recent"]) await scope.data.session.message.sync(id)
++    jest.advanceTimersByTime(IDLE / 2)
++    expect(scope.cached("old")).toBe(false)
++    expect(scope.cached("recent")).toBe(true)
++    jest.advanceTimersByTime(IDLE / 2)
++    expect(scope.cached("recent")).toBe(false)
++  } finally {
++    scope.dispose()
++    jest.useRealTimers()
++  }
++})
+-- 
+2.50.1 (Apple Git-155)
+

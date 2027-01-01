@@ -1,0 +1,118 @@
+From 5718642c49f6b7adf4a4de0e52ef9cac99a36a58 Mon Sep 17 00:00:00 2001
+From: Liz-Lian <183992625+Liz-Lian@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 01:40:26 +0800
+Subject: [PATCH 8/9] fix(core): release model requests retained by project
+ lookup cache
+
+---
+ packages/core/src/session/project-fallback.ts | 26 ++++++++++++--
+ .../test/session-project-fallback.test.ts     | 35 +++++++++++++++++++
+ 2 files changed, 58 insertions(+), 3 deletions(-)
+
+diff --git a/packages/core/src/session/project-fallback.ts b/packages/core/src/session/project-fallback.ts
+index 05ac283a3f..8cf11f2b28 100644
+--- a/packages/core/src/session/project-fallback.ts
++++ b/packages/core/src/session/project-fallback.ts
+@@ -6,7 +6,7 @@ import { Global } from "@opencode/util/global"
+ import { Hash } from "@opencode/util/hash"
+ import { Patch } from "@opencode/util/patch"
+ import { collectStream } from "@opencode/util/process"
+-import { Cache, Duration, Effect, Exit, Option, Result } from "effect"
++import { Cache, Context, Duration, Effect, Exit, Option, Result, Tracer } from "effect"
+ import { ChildProcess } from "effect/process"
+ import path from "node:path"
+ import { fileURLToPath } from "node:url"
+@@ -34,6 +34,26 @@ const MAX_CANDIDATES = 32
+ const REMOTE_STDOUT_BYTES = 16 * 1024
+ const CACHED_ID_MAX_BYTES = 256
+ 
++// Cache entries retain their lookup fibers, including the parent span's exit value.
++// Keep trace correlation without retaining the prepared model request and its full history.
++const getCached = <K, A, E, R>(cache: Cache.Cache<K, A, E, R>, key: K) =>
++  Cache.get(cache, key).pipe(
++    Effect.updateContext<R, R>((context) => {
++      const parent = Context.getOrUndefined(context, Tracer.ParentSpan)
++      return parent === undefined || parent._tag === "ExternalSpan"
++        ? context
++        : Context.add(
++            context,
++            Tracer.ParentSpan,
++            Tracer.externalSpan({
++              traceId: parent.traceId,
++              spanId: parent.spanId,
++              sampled: parent.sampled,
++            }),
++          )
++    }),
++  )
++
+ const TOOL = {
+   edit: "edit" satisfies typeof EditTool.name,
+   write: "write" satisfies typeof WriteTool.name,
+@@ -473,7 +493,7 @@ export const make = Effect.gen(function* () {
+     if (!resolved) return undefined
+     if (candidate.kind === "file") return rules.dirname(resolved)
+     if (candidate.kind === "directory") return resolved
+-    return (yield* Cache.get(isDirCache, resolved)) ? resolved : rules.dirname(resolved)
++    return (yield* getCached(isDirCache, resolved)) ? resolved : rules.dirname(resolved)
+   })
+ 
+   const resolveBucket = Effect.fnUntraced(function* (
+@@ -491,7 +511,7 @@ export const make = Effect.gen(function* () {
+       tried.add(key)
+       if (tried.size > MAX_CANDIDATES) return { id: undefined, capped: true, transient }
+       if (isInternal(directory, roots)) continue
+-      const entry = yield* Cache.get(cache, directory)
++      const entry = yield* getCached(cache, directory)
+       if (entry.id !== null) return { id: entry.id, capped: false, transient: false }
+       if (!entry.cacheable) transient = true
+     }
+diff --git a/packages/core/test/session-project-fallback.test.ts b/packages/core/test/session-project-fallback.test.ts
+index 7fcef98bda..dace383b54 100644
+--- a/packages/core/test/session-project-fallback.test.ts
++++ b/packages/core/test/session-project-fallback.test.ts
+@@ -505,6 +505,41 @@ describe("SessionModelRequest project header fallback", () => {
+     }),
+   )
+ 
++  it.live("keeps only external parent spans on finished project lookup fibers", () =>
++    Effect.gen(function* () {
++      const root = AbsolutePath.make("/work/fallback-home")
++      const fs = yield* FSUtil.Service
++      const lookupFibers = new Set<Fiber.Fiber<unknown, unknown>>()
++      const observe = <A>(effect: Effect.Effect<A>) =>
++        Effect.withFiber((fiber) => {
++          lookupFibers.add(fiber)
++          return effect
++        })
++      const fallback = yield* SessionProjectFallback.make.pipe(
++        Effect.provideService(Location.Service, Location.Service.of(location(Location.Ref.make({ directory: root })))),
++        Effect.provideService(Project.Service, makeSpyProject((dir) => resolvedVcs(dir, "proj_lookup")).service),
++        Effect.provideService(FSUtil.Service, {
++          ...fs,
++          isDir: (target) => observe(fs.isDir(target)),
++          resolve: (target) => observe(fs.resolve(target)),
++        }),
++      )
++      const span = yield* Effect.makeSpanScoped("prepare model request")
++      const messages = [Message.user("read in repo"), ...toolStep("read", { path: "/work/repo/file.ts" })]
++      const id = yield* fallback
++        .resolve(Session.ID.make("ses_lookup_span"), Project.ID.make("proj_home"), messages)
++        .pipe(Effect.withParentSpan(span))
++
++      expect(id).toBe(Project.ID.make("proj_lookup"))
++      expect(lookupFibers.size).toBe(2)
++      for (const fiber of lookupFibers) {
++        expect(fiber.pollUnsafe()?._tag).toBe("Success")
++        // Effect clears a finished fiber's context but leaves its derived span cache.
++        expect(fiber.cache.span).toMatchObject({ _tag: "ExternalSpan", traceId: span.traceId, spanId: span.spanId })
++      }
++    }),
++  )
++
+   it.effect("caches directory lookups and uses an incremental per-session cursor that resets on rewind", () =>
+     Effect.gen(function* () {
+       const root = AbsolutePath.make("/home/user")
+-- 
+2.50.1 (Apple Git-155)
+
