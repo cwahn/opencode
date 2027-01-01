@@ -1,14 +1,14 @@
-From f919d5d30bf7b48b74212597da67a60bc890f2b0 Mon Sep 17 00:00:00 2001
+From 7bf68a1e0e20799bd15b8ee442da87bf566be9e1 Mon Sep 17 00:00:00 2001
 From: cwahn <80148667+cwahn@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 13:39:48 +0900
-Subject: [PATCH 10/10] fix(client): evict transcripts for unknown sessions
+Subject: [PATCH] fix(client): evict transcripts for unknown sessions
 
 Sweep event-only transcripts that have no session metadata or reader. Keep optimistic inputs, in-flight family discovery, and attention state, and reload history when the session is opened.
 ---
  packages/client/src/solid/data.ts             |  85 +++--
  packages/client/src/solid/retention.ts        |   3 +-
- .../context/unknown-session-retention.test.ts | 316 ++++++++++++++++++
- 3 files changed, 384 insertions(+), 20 deletions(-)
+ .../context/unknown-session-retention.test.ts | 317 ++++++++++++++++++
+ 3 files changed, 385 insertions(+), 20 deletions(-)
  create mode 100644 packages/tui/test/context/unknown-session-retention.test.ts
 
 diff --git a/packages/client/src/solid/data.ts b/packages/client/src/solid/data.ts
@@ -227,10 +227,10 @@ index a7ec8e25c0..72ffd3c75b 100644
          if (!session.message.list(info.id).length || session.status(info.id) === "running") continue
 diff --git a/packages/tui/test/context/unknown-session-retention.test.ts b/packages/tui/test/context/unknown-session-retention.test.ts
 new file mode 100644
-index 0000000000..6b43ae5fc3
+index 0000000000..c0e0296689
 --- /dev/null
 +++ b/packages/tui/test/context/unknown-session-retention.test.ts
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,317 @@
 +import { expect, jest, test } from "bun:test"
 +import type { OpenCodeEvent, SessionInfo, SessionMessageInfo } from "@opencode/client"
 +import { createData, createSessionRetention, type CreateDataInput } from "@opencode/client/solid"
@@ -483,7 +483,8 @@ index 0000000000..6b43ae5fc3
 +  using scope = fixture()
 +  scope.start()
 +  const permission = { id: "per_unseen", sessionID: id, action: "shell", resources: ["echo hello"] }
-+  const form = { id: "frm_unseen", sessionID: id, title: "Question", fields: [{ type: "string" as const, key: "a" }] }
++  const fields: [{ type: "string"; key: string }] = [{ type: "string", key: "a" }]
++  const form = { id: "frm_unseen", sessionID: id, title: "Question", fields }
 +  scope.send("permission.asked", permission)
 +  scope.send("form.created", { form })
 +  scope.sweep()
